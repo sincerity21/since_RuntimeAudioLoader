@@ -1,0 +1,36 @@
+# Build & staged binary output
+build/
+dist/
+*.dll
+*.exe
+*.obj
+*.res
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.zip
+*.7z
+
+# Runtime log output
+RuntimeAudioLoader.log
+*.log
+
+# Editor / OS
+.vs/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Secrets
+.env
+.env.*
+credentials.json
+
+# Extracted bank dumps and owner sound packs.
+extracted/
+*.wav
+*.wem
+*.bnk
+ue4ss/Mods/RuntimeAudioLoader/configs/*
+!ue4ss/Mods/RuntimeAudioLoader/configs/.gitkeep

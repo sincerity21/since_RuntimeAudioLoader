@@ -1,0 +1,91 @@
+RuntimeAudioLoader
+
+A pack is a folder of loose .wav files named {prefix}_{mediaId}.wav. The digits after
+the last underscore before .wav are the Wwise media id. The prefix is ignored, so
+43_43281343.wav and pull_up_43281343.wav both publish media 43281343. Any other
+filename is logged and skipped. Two files in one folder with the same decimal: names
+are sorted case-insensitively and the later name wins.
+
+The INI maps a PlaneStringID or a decimal PlaneID to an ordered pack stack. An
+unlisted plane keeps the original media. A missing or rejected file in a pack leaves
+that one id on the original bytes. The DLL does not open a pack .bnk. LoadBank does
+not replace a live media id, so a listed plane does not request {pack}.bnk through
+bank open 0x020e4700.
+
+Add a plane by putting one .ini in the configs folder next to this file:
+
+    [f18f]
+    Pack = f18_cockpit
+    Pack = f18_weapons
+
+    [f16c]
+    Pack = f16_cockpit
+
+The loose files sit in the pack folders named by Pack:
+
+    configs\
+      planes.ini
+      f18_cockpit\
+        43_43281343.wav
+        102_116194437.wav
+      f18_weapons\
+        771_833713726.wav
+
+f16c is the live PlaneStringID for PlaneID 109. f18f is the live PlaneStringID for
+PlaneID 103. [f16c] and [109] are the same plane. [f18f] and [103] are PlaneID 103.
+
+A header is either a PlaneStringID or a decimal PlaneID. A PlaneStringID is stored
+in lowercase, so [F18F] is f18f. A header is a PlaneID when the whole header is a
+base-10 integer, zero or greater, and in range. [103], [+103], and [0103] are all
+PlaneID 103. The text "103" is not PlaneID 103.
+
+Pack is the folder name under configs, lowercased. A trailing .bnk on the value is
+still removed once, so Pack = viper.bnk records the folder viper.
+
+Stacked packs
+
+On entering a plane section the stack is replaced (new empty order). Each valid Pack
+line APPENDS. Earlier line = above = wins on a shared media id. Later lines fill ids
+the lines above did not accept. An invalid Pack is skipped and does not erase packs
+above. A later configs\*.ini that names the same plane replaces that whole stack; it
+does not merge under the earlier file. When [f18f] and [103] both match, the later
+section's stack wins as a whole.
+
+Files sort case-insensitively, A to Z. 10.ini loads before 2.ini, so 2.ini wins.
+RuntimeAudioLoader.ini is not part of that list. It holds VerboseLogging. A plane
+section written there is replaced when any configs file names the same plane.
+
+Save the files, then run runtimeaudioloader_reload in the UE4SS console. Reload reads
+RuntimeAudioLoader.ini again and rescans configs. Reload does not rewrite a media
+slot. The next alert of a different plane (or the same plane with pending ids / a
+changed stack) uses the map reload recorded.
+
+Format
+
+The bank file is not a normal WAV. The layout in the bank is format tag 0xFFFE, a
+24-byte fmt chunk, 16-bit, a JUNK chunk, then data. The DLL accepts a standard
+16-bit PCM WAV and converts it into that bank layout before publishing. It keeps the
+file's sample rate and channel count. It does not resample. If the file is already a
+RIFF with tag 0xFFFE, those bytes are published unchanged. A file that is not 16-bit
+PCM and not that bank layout is logged, and that id stays on the original bytes. A
+file larger than 64 MB is logged and left alone.
+
+What the DLL does
+
+On an alert, the post reads the event name first. A name that starts with HUD_ or
+DLC_HUD_ and contains ALERT is an alert name. SEEKER and LOCKON names are left alone,
+and the seeker path is not detoured. For an alert name, the object is checked the same
+way the threat widget checks that it is a player plane. PlaneID is the i32 at +0xB48.
+PlaneStringID comes from PlaneIDToPlaneStringID (0x004f9860).
+
+After init, a background thread reads every configured pack and wraps its wavs. Init
+does not wait on that thread. Before the original post plays, the DLL publishes every
+id in the merged stack when the media entry exists and its pointer is already non-null.
+Otherwise that id stays pending and is retried on the next alert. The plane is not
+marked finished while any id is pending. An unlisted plane restores every saved
+original pointer and size and clears pending. The same plane alerting again retries
+pending ids. If the ordered pack list changed, the whole stack is reapplied.
+
+The resident slot is the entry the getter at 0x0226be30 reads. The published buffer
+stays alive for the rest of the process. The DLL does not call bank open 0x020e4700.
+The DLL does not load a pak and does not generate a .bnk.

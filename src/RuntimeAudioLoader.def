@@ -1,0 +1,11 @@
+LIBRARY RuntimeAudioLoader
+EXPORTS
+    RuntimeAudioLoader_Init
+    RuntimeAudioLoader_Shutdown
+    RuntimeAudioLoader_Reload
+    RuntimeAudioLoader_GetStatus
+    RuntimeAudioLoader_QueryPack
+    RuntimeAudioLoader_QueryPackStack
+    luaopen_RuntimeAudioLoader
+    lua_RuntimeAudioLoader_Reload
+    lua_RuntimeAudioLoader_Status
