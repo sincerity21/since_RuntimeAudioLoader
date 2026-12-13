@@ -34,3 +34,4 @@ extracted/
 *.bnk
 ue4ss/Mods/RuntimeAudioLoader/configs/*
 !ue4ss/Mods/RuntimeAudioLoader/configs/.gitkeep
+Runtime Audio Loader.png

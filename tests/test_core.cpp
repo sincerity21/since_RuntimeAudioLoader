@@ -142,8 +142,10 @@ void TestSectionSplitAndPrecedence() {
     CHECK(!cfg.verboseLogging);
     CHECK(cfg.warnings.empty());
     CHECK(ral::AssignmentCount(cfg) == 4);
-    ExpectPack(cfg, "f18f", 103, "shared");
-    ExpectPack(cfg, "f18f", -1, "shared");
+    // Re-entering [f18f] appends; PlaneID 103 was created later so it wins when both match.
+    ExpectStack(cfg, "f18f", -1, { "hornet", "shared" });
+    ExpectPack(cfg, "f18f", -1, "hornet");
+    ExpectPack(cfg, "f18f", 103, "viper");
     ExpectPack(cfg, nullptr, 103, "viper");
     ExpectPack(cfg, "103abc", -1, "other");
     ExpectPack(cfg, "F15_MTD", -1, "mudhen");
@@ -187,7 +189,7 @@ void TestRejects() {
         "Pack =\n"
         "Pack = hornet.bnk.bnk\n";
     const ral::Config cfg = ral::ParseIniText(text);
-    CHECK(HasWarning(cfg, "Pack ignored outside a plane section"));
+    CHECK(HasWarning(cfg, "Pack ignored outside [All] or a plane section"));
     CHECK(HasWarning(cfg, "unrecognized VerboseLogging"));
     CHECK(HasWarning(cfg, "invalid Pack in [f18f]"));
     CHECK(HasWarning(cfg, "ignored key bank in [f18f]"));
@@ -254,14 +256,18 @@ void TestConfigsOrder() {
         files);
     CHECK(!cfg.verboseLogging);
     CHECK(HasWarning(cfg, "VerboseLogging ignored in a configs file"));
-    ExpectPack(cfg, "f18f", -1, "late");
-    ExpectPack(cfg, nullptr, 5, "viper");
+    // main shared + a.ini viper + f18f.ini hornet + m.ini late; QueryPack is the first entry.
+    ExpectStack(cfg, "f18f", -1, { "shared", "viper", "hornet", "late" });
+    ExpectPack(cfg, "f18f", -1, "shared");
+    // 10.ini before 2.ini by FileNameLess → hornet then viper.
+    ExpectStack(cfg, nullptr, 5, { "hornet", "viper" });
+    ExpectPack(cfg, nullptr, 5, "hornet");
     ExpectPack(cfg, "f16c", -1, "viper");
     ExpectPack(cfg, "F16C", -1, "viper");
     ExpectPack(cfg, "fa18f", -1, nullptr);
     ExpectPack(cfg, "103", -1, nullptr);
 
-    // Stack append inside one section (not last-wins overwrite).
+    // Stack append inside one section.
     std::vector<ral::NamedIni> one;
     ral::NamedIni only;
     only.fileName = "b.ini";
@@ -291,7 +297,7 @@ void TestStackedPacks() {
     ExpectStack(cfg, nullptr, 0, { "hornet", "viper" });
     ExpectStack(cfg, nullptr, 103, { "hornet", "weapons" });
 
-    // Later ini replaces the whole stack, not merge.
+    // Later ini appends; does not wipe the earlier stack.
     std::vector<ral::NamedIni> files;
     ral::NamedIni early;
     early.fileName = "a.ini";
@@ -301,18 +307,18 @@ void TestStackedPacks() {
     late.text = "[f18f]\nPack = solo\n";
     files.push_back(late);
     files.push_back(early);
-    const ral::Config replaced = ral::LoadPackMap("", files);
-    ExpectStack(replaced, "f18f", -1, { "solo" });
-    ExpectPack(replaced, "f18f", -1, "solo");
+    const ral::Config appended = ral::LoadPackMap("", files);
+    ExpectStack(appended, "f18f", -1, { "cockpit", "weapons", "solo" });
+    ExpectPack(appended, "f18f", -1, "cockpit");
 
-    // Re-entering the same section in one file replaces the stack.
+    // Re-entering the same section in one file appends.
     const ral::Config reset = ral::ParseIniText(
         "[f18f]\n"
         "Pack = a\n"
         "Pack = b\n"
         "[f18f]\n"
         "Pack = c\n");
-    ExpectStack(reset, "f18f", -1, { "c" });
+    ExpectStack(reset, "f18f", -1, { "a", "b", "c" });
     Pass("StackedPacks");
 }
 
@@ -358,15 +364,85 @@ void TestMergeStackWins() {
     d.capacity = 4;
     ordered.push_back(d);
 
+    // Later pack wins shared media id 10 (lower overrides upper).
     const std::vector<ral::MergedCue> merged = ral::MergePackStack(ordered);
     CHECK(merged.size() == 3);
-    CHECK(merged[0].mediaId == 10);
-    CHECK(merged[0].block == reinterpret_cast<void*>(1));
+    CHECK(merged[0].mediaId == 20);
     CHECK(merged[0].packName == "upper");
-    CHECK(merged[1].mediaId == 20);
+    CHECK(merged[1].mediaId == 10);
+    CHECK(merged[1].block == reinterpret_cast<void*>(3));
+    CHECK(merged[1].packName == "lower");
     CHECK(merged[2].mediaId == 30);
     CHECK(merged[2].packName == "lower");
     Pass("MergeStackWins");
+}
+
+void TestAllAndDropInPriority() {
+    CHECK(ral::FileNameLess("hornet.ini", "~pack_b.ini"));
+    CHECK(ral::FileNameLess("~pack_b.ini", "~~pack_b.ini"));
+    CHECK(ral::FileNameLess("z.ini", "~a.ini"));
+
+    const ral::Config allOnly = ral::ParseIniText(
+        "[All]\n"
+        "Pack = shared_alerts\n"
+        "Pack = shared_alerts\n"
+        "[*]\n"
+        "Pack = shared_voice\n");
+    CHECK(ral::AssignmentCount(allOnly) == 1);
+    ExpectStack(allOnly, nullptr, -1, { "shared_alerts", "shared_voice" });
+    ExpectStack(allOnly, "f22a", -1, { "shared_alerts", "shared_voice" });
+    ExpectPack(allOnly, "f22a", -1, "shared_alerts");
+
+    std::vector<ral::NamedIni> files;
+    ral::NamedIni shared;
+    shared.fileName = "00_shared.ini";
+    shared.text = "[All]\nPack = shared_alerts\n";
+    ral::NamedIni hornet;
+    hornet.fileName = "hornet.ini";
+    hornet.text = "[f18f]\nPack = hornet\n[f18e]\nPack = hornet\n";
+    ral::NamedIni packB;
+    packB.fileName = "~~pack_b.ini";
+    packB.text = "[f18f]\nPack = pack_b\n[f18e]\nPack = pack_b\n";
+    files.push_back(packB);
+    files.push_back(hornet);
+    files.push_back(shared);
+    const ral::Config cfg = ral::LoadPackMap("", files);
+    ExpectStack(cfg, "f18f", -1, { "shared_alerts", "hornet", "pack_b" });
+    ExpectStack(cfg, "f18e", -1, { "shared_alerts", "hornet", "pack_b" });
+    ExpectStack(cfg, "f16c", -1, { "shared_alerts" });
+    ExpectPack(cfg, "f18f", -1, "shared_alerts");
+
+    const std::vector<ral::ListedPack> rows = ral::ListAssignments(cfg);
+    CHECK(rows.size() == 3);
+    CHECK(rows[0].keyLabel == "All");
+    CHECK(rows[0].packs.size() == 1);
+    CHECK(rows[0].packs[0] == "shared_alerts");
+
+    // Plane overrides All on the same media id (later in merged cue order).
+    std::vector<ral::PackCueView> ordered;
+    ral::PackCueView allCue;
+    allCue.packName = "shared_alerts";
+    allCue.fileName = "1_10.wav";
+    allCue.mediaId = 10;
+    allCue.accepted = true;
+    allCue.block = reinterpret_cast<void*>(1);
+    allCue.size = 4;
+    allCue.capacity = 4;
+    ordered.push_back(allCue);
+    ral::PackCueView planeCue;
+    planeCue.packName = "hornet";
+    planeCue.fileName = "2_10.wav";
+    planeCue.mediaId = 10;
+    planeCue.accepted = true;
+    planeCue.block = reinterpret_cast<void*>(2);
+    planeCue.size = 8;
+    planeCue.capacity = 8;
+    ordered.push_back(planeCue);
+    const std::vector<ral::MergedCue> merged = ral::MergePackStack(ordered);
+    CHECK(merged.size() == 1);
+    CHECK(merged[0].block == reinterpret_cast<void*>(2));
+    CHECK(merged[0].packName == "hornet");
+    Pass("AllAndDropInPriority");
 }
 
 bool EventIsAlert(const wchar_t* text) {
@@ -810,7 +886,7 @@ void TestPreloadMatchesAlertWrap() {
 
 void TestPublishPendingHelpers() {
     CHECK(ral::DecidePublishReady(false, nullptr) == ral::PublishReady::PendingMissingEntry);
-    CHECK(ral::DecidePublishReady(true, nullptr) == ral::PublishReady::PendingNullPointer);
+    CHECK(ral::DecidePublishReady(true, nullptr) == ral::PublishReady::Ready);
     alignas(16) static unsigned char live[4] = {};
     CHECK(ral::DecidePublishReady(true, live) == ral::PublishReady::Ready);
     CHECK(ral::IsPublishPending(ral::PublishReady::PendingMissingEntry));
@@ -945,6 +1021,7 @@ int main() {
     TestConfigsOrder();
     TestStackedPacks();
     TestMergeStackWins();
+    TestAllAndDropInPriority();
     TestAlertNameAndOnce();
     TestMediaFileNames();
     TestWavBankLayout();

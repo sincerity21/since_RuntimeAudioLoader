@@ -1,14 +1,14 @@
 #pragma once
 
 // RuntimeAudioLoader pack map. Pure C++14, no Win32, so the DLL and the offline tests share one parser.
- // A section is a PlaneStringID or a decimal PlaneID. Pack is the folder name under configs.
+ // A section is [All]/[*], a PlaneStringID, or a decimal PlaneID. Pack is the folder name under configs.
  // A trailing .bnk is stripped once, so Pack = viper.bnk is the folder viper.
- // Drop-in files under configs/ are merged in case-insensitive filename order. This header does not
- // read wavs and does not install a hook.
+ // Drop-in files under configs/ are merged in case-insensitive filename order (~ sorts after z,
+ // same feel as ACE7 ~mods / TrueOrdnance). This header does not read wavs and does not install a hook.
  //
- // Assignment is an ordered pack stack. On entering a plane section the stack is replaced
- // (new order, empty packs). Each valid Pack line APPENDS. Earlier line = above = wins on a
- // shared media id. A later configs\*.ini that names the same plane replaces the whole stack.
+ // Pack= always APPENDS (re-entering a section does not wipe). Duplicate pack folder names in the
+ // same stack are skipped. QueryPackStack is All packs, then the plane stack. MergePackStack uses
+ // later-wins on a shared media id (plane overrides All; later ini / later Pack overrides earlier).
 
 #include <algorithm>
 #include <cctype>
@@ -144,7 +144,8 @@ enum class SectionKind {
     General = 0,
     PlaneString = 1,
     PlaneId = 2,
-    Invalid = 3
+    All = 3,
+    Invalid = 4
 };
 
 struct SectionRef {
@@ -160,8 +161,9 @@ inline std::string ShortToken(const std::string& s) {
     return s.substr(0, 80);
 }
 
-// General is reserved for VerboseLogging. A usable PlaneID is a strict base-10 integer >= 0
- // that fits in a long. Any other letter/digit/underscore token is a PlaneStringID.
+// General is reserved for VerboseLogging. [All] / [*] is the universal pack stack.
+ // A usable PlaneID is a strict base-10 integer >= 0. Any other letter/digit/underscore token
+ // is a PlaneStringID (* is only valid as the All alias, not as a plane string).
 inline SectionRef ClassifySection(const std::string& rawHeader, std::string& outWarning) {
     SectionRef ref;
     outWarning.clear();
@@ -173,6 +175,10 @@ inline SectionRef ClassifySection(const std::string& rawHeader, std::string& out
     const std::string lower = ToLowerAscii(trimmed);
     if (lower == "general") {
         ref.kind = SectionKind::General;
+        return ref;
+    }
+    if (lower == "all" || lower == "*") {
+        ref.kind = SectionKind::All;
         return ref;
     }
 
@@ -203,6 +209,7 @@ struct Assignment {
 
 struct Config {
     bool verboseLogging = true;
+    Assignment all;
     std::unordered_map<std::string, Assignment> byString;
     std::unordered_map<int, Assignment> byId;
     std::vector<std::string> warnings;
@@ -211,6 +218,9 @@ struct Config {
 
 inline std::size_t AssignmentCount(const Config& cfg) {
     std::size_t n = 0;
+    if (!cfg.all.packs.empty()) {
+        ++n;
+    }
     for (const auto& kv : cfg.byString) {
         if (!kv.second.packs.empty()) {
             ++n;
@@ -225,6 +235,9 @@ inline std::size_t AssignmentCount(const Config& cfg) {
 }
 
 inline std::string SectionLabel(const SectionRef& section) {
+    if (section.kind == SectionKind::All) {
+        return "All";
+    }
     if (section.kind == SectionKind::PlaneString) {
         return section.planeString;
     }
@@ -251,31 +264,66 @@ inline std::string FormatPackStack(const std::vector<std::string>& packs) {
     return out;
 }
 
-// Entering a plane section replaces that plane's assignment with a new empty stack.
-inline void BeginPlaneAssignment(Config& cfg, const SectionRef& section) {
-    Assignment row;
-    row.order = cfg.nextOrder++;
+inline bool PackListContains(const std::vector<std::string>& packs, const std::string& pack) {
+    for (const std::string& existing : packs) {
+        if (existing == pack) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// First visit creates the assignment. Re-entry keeps packs and order (drop-in append model).
+inline void EnsureAssignment(Config& cfg, const SectionRef& section) {
+    if (section.kind == SectionKind::All) {
+        if (cfg.all.order == 0) {
+            cfg.all.order = cfg.nextOrder++;
+        }
+        return;
+    }
     if (section.kind == SectionKind::PlaneString) {
-        cfg.byString[section.planeString] = row;
-    } else if (section.kind == SectionKind::PlaneId) {
-        cfg.byId[section.planeId] = row;
+        if (cfg.byString.find(section.planeString) == cfg.byString.end()) {
+            Assignment row;
+            row.order = cfg.nextOrder++;
+            cfg.byString[section.planeString] = row;
+        }
+        return;
+    }
+    if (section.kind == SectionKind::PlaneId) {
+        if (cfg.byId.find(section.planeId) == cfg.byId.end()) {
+            Assignment row;
+            row.order = cfg.nextOrder++;
+            cfg.byId[section.planeId] = row;
+        }
     }
 }
 
-// Valid Pack APPENDS. Invalid Pack is skipped by the caller and does not erase packs above.
+// Valid Pack APPENDS when the folder id is new in that stack. Invalid Pack is skipped by the caller.
 inline void AppendPack(Config& cfg, const SectionRef& section, const std::string& pack) {
+    if (section.kind == SectionKind::All) {
+        if (!PackListContains(cfg.all.packs, pack)) {
+            cfg.all.packs.push_back(pack);
+        }
+        return;
+    }
     if (section.kind == SectionKind::PlaneString) {
         const auto it = cfg.byString.find(section.planeString);
         if (it == cfg.byString.end()) {
             return;
         }
-        it->second.packs.push_back(pack);
-    } else if (section.kind == SectionKind::PlaneId) {
+        if (!PackListContains(it->second.packs, pack)) {
+            it->second.packs.push_back(pack);
+        }
+        return;
+    }
+    if (section.kind == SectionKind::PlaneId) {
         const auto it = cfg.byId.find(section.planeId);
         if (it == cfg.byId.end()) {
             return;
         }
-        it->second.packs.push_back(pack);
+        if (!PackListContains(it->second.packs, pack)) {
+            it->second.packs.push_back(pack);
+        }
     }
 }
 
@@ -288,7 +336,7 @@ inline void AddWarning(Config& cfg, const std::string& sourceName, const std::st
 }
 
 // Case-insensitive filename order, then raw bytes when the names differ only by case.
- // Same primary key TrueOrdnance uses for configs\*.ini. A later name wins.
+ // Same key TrueOrdnance / ACE7 ~mods use: ~ sorts after z, so a later name wins conflicts.
 inline bool FileNameLess(const std::string& a, const std::string& b) {
     const std::size_t n = (a.size() < b.size()) ? a.size() : b.size();
     for (std::size_t i = 0; i < n; ++i) {
@@ -333,8 +381,11 @@ inline void ParseIniInto(Config& cfg, const std::string& text, const std::string
             if (!warning.empty()) {
                 AddWarning(cfg, sourceName, warning);
             }
-            if (section.kind == SectionKind::PlaneString || section.kind == SectionKind::PlaneId) {
-                BeginPlaneAssignment(cfg, section);
+            if (section.kind == SectionKind::PlaneString
+                || section.kind == SectionKind::PlaneId
+                || section.kind == SectionKind::All)
+            {
+                EnsureAssignment(cfg, section);
             }
             continue;
         }
@@ -362,7 +413,7 @@ inline void ParseIniInto(Config& cfg, const std::string& text, const std::string
                     AddWarning(cfg, sourceName, "VerboseLogging ignored in a configs file");
                 }
             } else if (key == "pack") {
-                AddWarning(cfg, sourceName, "Pack ignored outside a plane section");
+                AddWarning(cfg, sourceName, "Pack ignored outside [All] or a plane section");
             }
             continue;
         }
@@ -394,9 +445,8 @@ struct NamedIni {
     std::string text;
 };
 
-// mainText is RuntimeAudioLoader.ini (VerboseLogging, and any plane section written there).
- // dropins are configs\*.ini. They are sorted here, so the caller's order is not the winner.
- // A later filename replaces the same PlaneStringID or PlaneID whole stack.
+// mainText is RuntimeAudioLoader.ini (VerboseLogging, and any All/plane section written there).
+ // dropins are configs\*.ini. Sorted by FileNameLess (~ after z); Pack lines append across files.
 inline Config LoadPackMap(const std::string& mainText, std::vector<NamedIni> dropins) {
     Config cfg;
     ParseIniInto(cfg, mainText, "RuntimeAudioLoader.ini", true);
@@ -431,20 +481,28 @@ inline const Assignment* ResolveAssignment(const Config& cfg, const char* planeS
     return best;
 }
 
-// Returns the ordered pack stack for the winning assignment. Empty when unlisted.
+inline void AppendUniquePacks(std::vector<std::string>& out, const std::vector<std::string>& packs) {
+    for (const std::string& pack : packs) {
+        if (!PackListContains(out, pack)) {
+            out.push_back(pack);
+        }
+    }
+}
+
+// All packs first, then the winning plane stack. Empty only when both are empty.
 inline bool QueryPackStack(
     const Config& cfg,
     const char* planeStringId,
     int planeId,
     std::vector<std::string>& outPacks)
 {
+    outPacks.clear();
+    AppendUniquePacks(outPacks, cfg.all.packs);
     const Assignment* best = ResolveAssignment(cfg, planeStringId, planeId);
-    if (!best || best->packs.empty()) {
-        outPacks.clear();
-        return false;
+    if (best) {
+        AppendUniquePacks(outPacks, best->packs);
     }
-    outPacks = best->packs;
-    return true;
+    return !outPacks.empty();
 }
 
 // ABI helper: primary/first pack only.
@@ -482,7 +540,14 @@ struct ListedPack {
 
 inline std::vector<ListedPack> ListAssignments(const Config& cfg) {
     std::vector<ListedPack> rows;
-    rows.reserve(cfg.byString.size() + cfg.byId.size());
+    rows.reserve(1 + cfg.byString.size() + cfg.byId.size());
+    if (!cfg.all.packs.empty()) {
+        ListedPack row;
+        row.keyLabel = "All";
+        row.packs = cfg.all.packs;
+        row.order = cfg.all.order;
+        rows.push_back(row);
+    }
     for (const auto& kv : cfg.byString) {
         if (kv.second.packs.empty()) {
             continue;

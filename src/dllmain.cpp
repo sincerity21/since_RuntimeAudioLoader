@@ -7,8 +7,9 @@
  // open 0x020e4700. Quit passes that published pointer to the game heap free at 0x022d9e80.
  // The detour on that free returns without releasing a pointer this DLL allocated.
  //
- // Plane mappings are configs\*.ini. A plane may list an ordered pack stack. The detour is
- // the alert post only. Static CRT (/MT), imports ONLY KERNEL32.dll,
+ // Plane mappings are configs\*.ini ([All]/[*] plus per-plane). Pack lines append across
+ // drop-ins; FileNameLess order (~ after z) matches ACE7 ~mods. Later pack wins a shared
+ // media id. The detour is the alert post only. Static CRT (/MT), imports ONLY KERNEL32.dll,
  // ABI-neutral luaopen_RuntimeAudioLoader.
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -399,7 +400,7 @@ void LoadConfigFromDiskLocked() {
     std::sort(dropins.begin(), dropins.end(), [](const ral::NamedIni& a, const ral::NamedIni& b) {
         return ral::FileNameLess(a.fileName, b.fileName);
     });
-    LogInfo("configs: %u *.ini file(s). Case-insensitive filename order; a later file replaces a plane's whole stack.",
+    LogInfo("configs: %u *.ini file(s). Case-insensitive filename order (~ sorts after z); Pack lines append; later pack wins a shared media id.",
         static_cast<unsigned>(dropins.size()));
     for (const ral::NamedIni& file : dropins) {
         LogInfo("  configs\\%s", file.fileName.c_str());
@@ -749,7 +750,7 @@ bool ApplySlotEdits(const std::vector<SlotEdit>& edits, std::unordered_set<std::
             if (ral::IsPublishPending(ready)) {
                 stillPending.insert(edit.mediaId);
                 if (!slot.loggedPending) {
-                    LogInfo("Media 0x%08X entry pointer is still null. That id stays pending.", edit.mediaId);
+                    LogInfo("Media 0x%08X is not ready to publish. That id stays pending.", edit.mediaId);
                     slot.loggedPending = true;
                 }
                 continue;
@@ -1169,6 +1170,9 @@ void EnsurePreloadThreadLocked() {
 
 void QueueConfiguredPacksLocked() {
     std::vector<std::string> names;
+    for (const std::string& pack : g_State.cfg.all.packs) {
+        names.push_back(pack);
+    }
     for (const auto& kv : g_State.cfg.byString) {
         for (const std::string& pack : kv.second.packs) {
             names.push_back(pack);

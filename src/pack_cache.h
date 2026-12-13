@@ -4,13 +4,15 @@
 // Preload is the only path that reads a file. Publish copies a pointer and a size
 // from bytes that were already wrapped. No function here opens a file.
 //
- // Slots are keyed by mediaId. Publish skips an id when the entry is missing or the
- // live pointer is still null (pending). The quit free hook consults an open-addressed
+ // Slots are keyed by mediaId. Publish skips an id only when the hash entry is missing
+ // (pending). A null live pointer is still publishable. MergePackStack: later pack in the
+ // ordered list wins a shared mediaId. The quit free hook consults an open-addressed
  // published-pointer set — PlanGameFree / IsPublishedBlock take that table.
 
 #include "cues.h"
 #include "wav_bank.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -158,20 +160,17 @@ inline void ApplyDecision(LiveSlot& live, const SlotDecision& decision) {
     }
 }
 
-// Publish every id in the merged stack when the entry exists AND the pointer is already
- // non-null. Otherwise leave pending.
+// Publish when the hash entry exists. A null live pointer is normal before first bank
+// load; the slots getter uses the qword when we set it (same as RWRAlertLoader).
 enum class PublishReady {
     Ready = 0,
     PendingMissingEntry = 1,
-    PendingNullPointer = 2
+    PendingNullPointer = 2 // unused; kept for ABI/tests
 };
 
-inline PublishReady DecidePublishReady(bool entryFound, void* livePtr) {
+inline PublishReady DecidePublishReady(bool entryFound, void* /*livePtr*/) {
     if (!entryFound) {
         return PublishReady::PendingMissingEntry;
-    }
-    if (livePtr == nullptr) {
-        return PublishReady::PendingNullPointer;
     }
     return PublishReady::Ready;
 }
@@ -180,7 +179,7 @@ inline bool IsPublishPending(PublishReady ready) {
     return ready != PublishReady::Ready;
 }
 
-// Merge stacked packs: earlier pack wins a shared media id; later packs fill missing ids.
+// Merge stacked packs: later pack wins a shared media id; earlier packs fill remaining ids.
 struct MergedCue {
     std::string fileName;
     std::uint32_t mediaId = 0;
@@ -204,7 +203,8 @@ inline std::vector<MergedCue> MergePackStack(const std::vector<PackCueView>& ord
     std::unordered_set<std::uint32_t> taken;
     std::vector<MergedCue> out;
     out.reserve(ordered.size());
-    for (const PackCueView& cue : ordered) {
+    for (std::size_t i = ordered.size(); i > 0; --i) {
+        const PackCueView& cue = ordered[i - 1];
         if (!cue.accepted || cue.block == nullptr || cue.size == 0 || cue.capacity < cue.size) {
             continue;
         }
@@ -220,6 +220,7 @@ inline std::vector<MergedCue> MergePackStack(const std::vector<PackCueView>& ord
         row.packName = cue.packName;
         out.push_back(row);
     }
+    std::reverse(out.begin(), out.end());
     return out;
 }
 
