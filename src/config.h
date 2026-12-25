@@ -202,8 +202,14 @@ inline SectionRef ClassifySection(const std::string& rawHeader, std::string& out
     return ref;
 }
 
+struct PackEntry {
+    std::string pack;
+    int seq = 0;
+};
+
 struct Assignment {
     std::vector<std::string> packs;
+    std::vector<PackEntry> entries;
     int order = 0;
 };
 
@@ -214,6 +220,7 @@ struct Config {
     std::unordered_map<int, Assignment> byId;
     std::vector<std::string> warnings;
     int nextOrder = 1;
+    int nextSeq = 1;
 };
 
 inline std::size_t AssignmentCount(const Config& cfg) {
@@ -303,6 +310,10 @@ inline void AppendPack(Config& cfg, const SectionRef& section, const std::string
     if (section.kind == SectionKind::All) {
         if (!PackListContains(cfg.all.packs, pack)) {
             cfg.all.packs.push_back(pack);
+            PackEntry entry;
+            entry.pack = pack;
+            entry.seq = cfg.nextSeq++;
+            cfg.all.entries.push_back(entry);
         }
         return;
     }
@@ -313,6 +324,10 @@ inline void AppendPack(Config& cfg, const SectionRef& section, const std::string
         }
         if (!PackListContains(it->second.packs, pack)) {
             it->second.packs.push_back(pack);
+            PackEntry entry;
+            entry.pack = pack;
+            entry.seq = cfg.nextSeq++;
+            it->second.entries.push_back(entry);
         }
         return;
     }
@@ -323,6 +338,10 @@ inline void AppendPack(Config& cfg, const SectionRef& section, const std::string
         }
         if (!PackListContains(it->second.packs, pack)) {
             it->second.packs.push_back(pack);
+            PackEntry entry;
+            entry.pack = pack;
+            entry.seq = cfg.nextSeq++;
+            it->second.entries.push_back(entry);
         }
     }
 }
@@ -402,15 +421,22 @@ inline void ParseIniInto(Config& cfg, const std::string& text, const std::string
 
         const bool inGeneral = !haveSection || section.kind == SectionKind::General;
         if (inGeneral) {
-            if (key == "verboselogging" || key == "verboselog") {
+            if (key == "verboselog") {
                 if (applyGeneral) {
                     bool ok = true;
                     cfg.verboseLogging = ParseBoolToken(val, cfg.verboseLogging, &ok);
                     if (!ok) {
-                        AddWarning(cfg, sourceName, "unrecognized VerboseLogging");
+                        AddWarning(cfg, sourceName, "unrecognized VerboseLog");
                     }
                 } else {
-                    AddWarning(cfg, sourceName, "VerboseLogging ignored in a configs file");
+                    AddWarning(cfg, sourceName, "VerboseLog ignored in a configs file");
+                }
+            } else if (key == "verboselogging") {
+                if (applyGeneral) {
+                    AddWarning(cfg, sourceName,
+                        "Outdated RuntimeAudioLoader.ini key 'VerboseLogging' detected — replace RuntimeAudioLoader.ini with the latest template (use VerboseLog under [General]).");
+                } else {
+                    AddWarning(cfg, sourceName, "VerboseLog ignored in a configs file");
                 }
             } else if (key == "pack") {
                 AddWarning(cfg, sourceName, "Pack ignored outside [All] or a plane section");
@@ -489,7 +515,8 @@ inline void AppendUniquePacks(std::vector<std::string>& out, const std::vector<s
     }
 }
 
-// All packs first, then the winning plane stack. Empty only when both are empty.
+// All packs first, then [PlaneStringID] and [PlaneID] entries merged in INI load/line order.
+// Empty only when none match.
 inline bool QueryPackStack(
     const Config& cfg,
     const char* planeStringId,
@@ -498,9 +525,30 @@ inline bool QueryPackStack(
 {
     outPacks.clear();
     AppendUniquePacks(outPacks, cfg.all.packs);
-    const Assignment* best = ResolveAssignment(cfg, planeStringId, planeId);
-    if (best) {
-        AppendUniquePacks(outPacks, best->packs);
+
+    std::vector<PackEntry> planeEntries;
+    if (planeStringId && planeStringId[0] != '\0') {
+        const std::string key = ToLowerAscii(Trim(std::string(planeStringId)));
+        if (!key.empty()) {
+            const auto it = cfg.byString.find(key);
+            if (it != cfg.byString.end()) {
+                planeEntries.insert(planeEntries.end(), it->second.entries.begin(), it->second.entries.end());
+            }
+        }
+    }
+    if (planeId >= 0) {
+        const auto it = cfg.byId.find(planeId);
+        if (it != cfg.byId.end()) {
+            planeEntries.insert(planeEntries.end(), it->second.entries.begin(), it->second.entries.end());
+        }
+    }
+    std::sort(planeEntries.begin(), planeEntries.end(), [](const PackEntry& a, const PackEntry& b) {
+        return a.seq < b.seq;
+    });
+    for (const PackEntry& entry : planeEntries) {
+        if (!PackListContains(outPacks, entry.pack)) {
+            outPacks.push_back(entry.pack);
+        }
     }
     return !outPacks.empty();
 }
@@ -626,8 +674,9 @@ inline bool WideRegionHas(const wchar_t* chars, int count, const wchar_t* lit) {
     return false;
 }
 
-// Alert names are the HUD_ / DLC_HUD_ events that contain ALERT.
- // SEEKER and LOCKON posts do not carry the player plane in rdx, so they are rejected here.
+// Alert and machine-voice names posted with APlayerPlane* in rdx:
+// HUD_ / DLC_HUD_ events containing ALERT, plus MachineV_ voice cues (MachineV_0001..0006).
+// SEEKER and LOCKON posts do not carry the player plane in rdx, so they are rejected here.
 inline bool IsAlertEventName(const wchar_t* chars, int count) {
     if (!chars || count <= 0) {
         return false;
@@ -637,6 +686,9 @@ inline bool IsAlertEventName(const wchar_t* chars, int count) {
     }
     if (count <= 0) {
         return false;
+    }
+    if (WideRegionStarts(chars, count, L"MachineV_")) {
+        return true;
     }
     const bool hud = WideRegionStarts(chars, count, L"HUD_")
         || WideRegionStarts(chars, count, L"DLC_HUD_");

@@ -86,7 +86,11 @@ echo [3/3] Building and running offline unit tests...
     "%ROOT%tests\test_core.cpp" kernel32.lib
 if errorlevel 1 exit /b 1
 
-"%BUILD%\test_core.exe"
+if "%~1"=="" (
+    "%BUILD%\test_core.exe"
+) else (
+    "%BUILD%\test_core.exe" "%~1"
+)
 if errorlevel 1 exit /b 1
 
 echo.

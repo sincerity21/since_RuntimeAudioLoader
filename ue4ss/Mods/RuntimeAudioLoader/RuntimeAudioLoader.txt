@@ -1,19 +1,25 @@
-RuntimeAudioLoader
+RuntimeAudioLoader (v1.1.0)
 
-A pack is a folder of loose .wav files named {prefix}_{mediaId}.wav. The digits after
-the last underscore before .wav are the Wwise media id. The prefix is ignored, so
-43_43281343.wav and pull_up_43281343.wav both publish media 43281343. Any other
-filename is logged and skipped. Two files in one folder with the same decimal: names
-are sorted case-insensitively and the later name wins.
+A pack is a folder of loose .wav or .wem files named {prefix}_{mediaId}.wav or
+{prefix}_{mediaId}.wem (case-insensitive). The digits after the last underscore before
+the extension are the Wwise media id. The prefix is ignored, so 43_43281343.wav and
+pull_up_43281343.wem both publish media 43281343. Any other filename is logged and
+skipped. Two files in one folder with the same decimal media id: names are sorted
+case-insensitively and the later name wins (.wem wins over .wav for the same base name).
 
-The INI maps a PlaneStringID or a decimal PlaneID to an ordered pack stack. An
-unlisted plane keeps the original media. A missing or rejected file in a pack leaves
-that one id on the original bytes. The DLL does not open a pack .bnk. LoadBank does
-not replace a live media id, so a listed plane does not request {pack}.bnk through
-bank open 0x020e4700.
+The INI maps [All] / [*] (every plane), a PlaneStringID, or a decimal PlaneID to an
+ordered pack stack. An unlisted plane with no [All] packs keeps the original media. A
+missing or rejected file in a pack leaves that one id on the original bytes. The DLL
+does not open a pack .bnk. LoadBank does not replace a live media id, so a listed plane
+does not request {pack}.bnk through bank open 0x020e4700.
 
-Add a plane by putting one .ini in the configs folder next to this file:
+Add packs by putting one or more .ini files in the configs folder next to this file:
 
+    ; configs\00_shared.ini
+    [All]
+    Pack = shared_alerts
+
+    ; configs\planes.ini
     [f18f]
     Pack = f18_cockpit
     Pack = f18_weapons
@@ -24,68 +30,87 @@ Add a plane by putting one .ini in the configs folder next to this file:
 The loose files sit in the pack folders named by Pack:
 
     configs\
+      00_shared.ini
       planes.ini
+      shared_alerts\
+        102_116194437.wav
       f18_cockpit\
         43_43281343.wav
-        102_116194437.wav
+        102_116194437.wem
       f18_weapons\
         771_833713726.wav
 
 f16c is the live PlaneStringID for PlaneID 109. f18f is the live PlaneStringID for
-PlaneID 103. [f16c] and [109] are the same plane. [f18f] and [103] are PlaneID 103.
+PlaneID 103. [f16c] and [109] refer to the same plane. [f18f] and [103] both match
+PlaneID 103.
 
-A header is either a PlaneStringID or a decimal PlaneID. A PlaneStringID is stored
-in lowercase, so [F18F] is f18f. A header is a PlaneID when the whole header is a
-base-10 integer, zero or greater, and in range. [103], [+103], and [0103] are all
-PlaneID 103. The text "103" is not PlaneID 103.
+A header is [All] / [*], a PlaneStringID, or a decimal PlaneID. A PlaneStringID is
+stored in lowercase, so [F18F] is f18f. A header is a PlaneID when the whole header is
+a base-10 integer, zero or greater, and in range. [103], [+103], and [0103] are all
+PlaneID 103.
 
 Pack is the folder name under configs, lowercased. A trailing .bnk on the value is
-still removed once, so Pack = viper.bnk records the folder viper.
+removed once, so Pack = viper.bnk records the folder viper.
 
-Stacked packs
+Stacked packs & drop-in order (~mods style)
 
-On entering a plane section the stack is replaced (new empty order). Each valid Pack
-line APPENDS. Earlier line = above = wins on a shared media id. Later lines fill ids
-the lines above did not accept. An invalid Pack is skipped and does not erase packs
-above. A later configs\*.ini that names the same plane replaces that whole stack; it
-does not merge under the earlier file. When [f18f] and [103] both match, the later
-section's stack wins as a whole.
+Each valid Pack line APPENDS; drop-in files do not wipe each other. Duplicate pack
+names in one stack are ignored. Invalid Pack lines are skipped and do not erase other
+packs.
 
-Files sort case-insensitively, A to Z. 10.ini loads before 2.ini, so 2.ini wins.
-RuntimeAudioLoader.ini is not part of that list. It holds VerboseLogging. A plane
-section written there is replaced when any configs file names the same plane.
+Configs sort case-insensitively (A to Z, and ~ sorts after z). 10.ini loads before
+2.ini, and hornet.ini loads before ~pack_b.ini. RuntimeAudioLoader.ini is read first
+and holds [General] VerboseLog = 1; put plane assignments in configs\*.ini.
 
-Save the files, then run runtimeaudioloader_reload in the UE4SS console. Reload reads
-RuntimeAudioLoader.ini again and rescans configs. Reload does not rewrite a media
-slot. The next alert of a different plane (or the same plane with pending ids / a
-changed stack) uses the map reload recorded.
+For a given plane, [All] packs load first, followed by per-plane packs in load order
+(including when different files mix [f18f] and [103] for the same plane). LATER pack
+wins on a shared media id: per-plane packs override [All], and later configs\*.ini
+files override earlier ones.
+
+Live reload
+
+Save your .ini or audio file changes, then run runtimeaudioloader_reload in the UE4SS
+console. Reload reads RuntimeAudioLoader.ini and configs\*.ini again and compares each
+pack folder's file metadata (name, size, modified time). Unchanged pack folders stay
+cached; only changed, added, or removed pack folders rebuild in the background. Reload
+does not rewrite resident slots mid-flight — the next sortie start or cue post applies
+the updated stack once preloading finishes.
 
 Format
 
-The bank file is not a normal WAV. The layout in the bank is format tag 0xFFFE, a
-24-byte fmt chunk, 16-bit, a JUNK chunk, then data. The DLL accepts a standard
-16-bit PCM WAV and converts it into that bank layout before publishing. It keeps the
-file's sample rate and channel count. It does not resample. If the file is already a
-RIFF with tag 0xFFFE, those bytes are published unchanged. A file that is not 16-bit
-PCM and not that bank layout is logged, and that id stays on the original bytes. A
-file larger than 64 MB is logged and left alone.
+AC7's in-bank PCM layout is RIFF WAVE with format tag 0xFFFE, a 24-byte fmt chunk
+(cbSize = 6 with Wwise channel config), 16-bit samples, a JUNK chunk, optional smpl
+loop chunk, and data:
+
+- Standard 16-bit PCM .wav (format tag 1) and 40-byte Windows 16-bit
+  WAVE_FORMAT_EXTENSIBLE PCM (tag 0xFFFE, PCM GUID) are automatically converted into
+  Wwise's 24-byte bank layout. Sample rate and channel count are preserved without
+  resampling, and any valid smpl loop chunk is copied through.
+- Pre-encoded Wwise .wav/.wem files are published unchanged: 24-byte Wwise PCM
+  (tag 0xFFFE, cbSize = 6), Wwise Vorbis (tag 0xFFFF, fmt >= 24 bytes), and Wwise
+  ADPCM (tag 0x0002, fmt >= 24 bytes). The codec must match what the target Wwise
+  event's HIRC source expects.
+- Truncated (<24-byte) 0xFFFE/0xFFFF/0x0002 chunks, non-16-bit PCM/float WAVs, and
+  files larger than 64 MB are logged and skipped, leaving that id on original bytes.
 
 What the DLL does
 
-On an alert, the post reads the event name first. A name that starts with HUD_ or
-DLC_HUD_ and contains ALERT is an alert name. SEEKER and LOCKON names are left alone,
-and the seeker path is not detoured. For an alert name, the object is checked the same
-way the threat widget checks that it is a player plane. PlaneID is the i32 at +0xB48.
-PlaneStringID comes from PlaneIDToPlaneStringID (0x004f9860).
+After init, a background thread reads every configured pack into contiguous
+16-byte-aligned memory slabs (init does not wait on disk I/O).
 
-After init, a background thread reads every configured pack and wraps its wavs. Init
-does not wait on that thread. Before the original post plays, the DLL publishes every
-id in the merged stack when the media entry exists and its pointer is already non-null.
-Otherwise that id stays pending and is retried on the next alert. The plane is not
-marked finished while any id is pending. An unlisted plane restores every saved
-original pointer and size and clears pending. The same plane alerting again retries
-pending ids. If the ordered pack list changed, the whole stack is reapplied.
+On sortie start, the HUD widget init hook (0x004b0980) identifies the local player's
+APlayerPlane (PlaneID at +0xB48, cached PlaneStringID from PlaneIDToPlaneStringID at
+0x004f9860) and publishes the merged pack stack before cockpit alerts, MachineV Betty
+voices, seeker tones, or weapon cues play.
 
-The resident slot is the entry the getter at 0x0226be30 reads. The published buffer
-stays alive for the rest of the process. The DLL does not call bank open 0x020e4700.
-The DLL does not load a pak and does not generate a .bnk.
+On sound post (0x003e5ef0), the hook handles HUD_*ALERT*, DLC_HUD_*ALERT*, MachineV_*
+cues (such as the MachineV_0006_Play friendly-fire caution), and local APlayerPlane
+cues — retrying any pending media ids and applying post-reload pack updates. SEEKER
+and LOCKON alert-name checks remain skipped unless triggered via a local player plane.
+
+Resident slots are the entries read by Wwise media getter 0x0226be30. When a plane has
+no packs, saved original pointers and sizes are restored (unless Wwise already replaced
+the slot during a bank reload). On bank unload/quit, the lock-free game free detour
+(0x022d9e80) skips pointers inside this DLL's slabs so Wwise only frees its own memory.
+The DLL does not call bank open 0x020e4700, does not load a pak, and does not build a
+.bnk file.

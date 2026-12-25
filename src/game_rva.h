@@ -7,6 +7,11 @@
 
 namespace rwrgame {
 
+// Supported Ace7Game.exe build (2022-11-02 Steam release). Verified via PE header before
+// installing detours so incompatible builds are refused cleanly.
+constexpr std::uint32_t kExpectedTimeDateStamp = 0x6362748Eu;
+constexpr std::uint32_t kExpectedSizeOfImage   = 0x0441A000u;
+
 // Sound post. 334 bytes. rcx is null, rdx is the component, r8 is a byte, r9 is the shared
 // FString, and the bus byte is the 5th argument. The first 20 bytes are four RIP-independent
 // stores, which is the stolen prologue. The post frees the FString data before it returns.
@@ -18,6 +23,22 @@ constexpr std::uint8_t kAlertPostPrologue[] = {
     0x48, 0x89, 0x74, 0x24, 0x18,
     0x48, 0x89, 0x7C, 0x24, 0x20,
 };
+
+// Shared flight HUD widget init (UNimbusUserWidget::NativeConstruct, 1490 bytes).
+// Signature: void __fastcall (void* widget). Calls GetOwningPlayerPawn, verifies
+// APlayerPlane::StaticClass, and stores the local APlayerPlane* at [widget + 0x210].
+// Runs at sortie start before alerts, MachineV, seeker, or weapon cues fire.
+// First 15 bytes are three RIP-independent stores.
+constexpr std::uint32_t kHudWidgetInit = 0x004b0980;
+constexpr std::uint8_t kHudWidgetInitPrologue[] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10,
+    0x48, 0x89, 0x74, 0x24, 0x18,
+    0x48, 0x89, 0x7C, 0x24, 0x20,
+};
+constexpr std::uint32_t kWidgetPlayerPlane = 0x210;
+
+// APlayerPlane vtable +0x6A0 -> 0x007F81B0 (checks MP proxy +0x2C == 1 or APawn::IsLocallyControlled).
+constexpr std::uint32_t kIsLocalPlayerVtblOff = 0x6A0;
 
 // Bank open. The DLL does not call this. LoadBank does not replace a live media id.
 // The address stays recorded so a later edit does not wire the alert path back to it.
@@ -42,6 +63,8 @@ constexpr std::uint32_t kMediaNodeId = 0x08;
 constexpr std::uint32_t kMediaNodeEntry = 0x10;
 constexpr std::uint32_t kMediaEntrySize = 0x08;
 constexpr std::uint32_t kMediaEntryHigh = 0x0C;
+constexpr std::uint32_t kMediaEntryNumSources = 0x18;
+constexpr std::uint32_t kMediaEntryRefCount = 0x20;
 
 // Game heap free, read from the pinned image. ecx is a heap index and rdx is the
 // user pointer. Null returns 1. Otherwise the body locks that heap

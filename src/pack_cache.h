@@ -35,6 +35,8 @@ struct PreparedCue {
     bool present = false;
     bool accepted = false;
     BankKind kind = BankKind::Rejected;
+    BankCodec codec = BankCodec::Unknown;
+    bool hasSmpl = false;
     std::string reason;
     std::vector<std::uint8_t> bytes;
     int sampleRate = 0;
@@ -58,6 +60,8 @@ inline PreparedCue PrepareCueFromFile(const CueFile& cue, const LoadedFile& file
     }
     const BankMedia media = PrepareBankMedia(file.bytes.data(), file.bytes.size());
     out.kind = media.kind;
+    out.codec = media.codec;
+    out.hasSmpl = media.hasSmpl;
     out.sampleRate = media.sampleRate;
     out.channelCount = media.channelCount;
     if (media.kind == BankKind::Rejected) {
@@ -145,6 +149,34 @@ inline SlotDecision PlanRestore(const SavedSlot& saved) {
     out.size = saved.originalSize;
     out.high = saved.originalHigh;
     return out;
+}
+
+// If a bank reload replaced the live slot with a non-RAL pointer, drop the stale saved
+// original so PlanPublish captures the fresh bank pointer instead.
+inline void RefreshSavedOnBankReload(SavedSlot& saved, bool liveIsOurs) {
+    if (saved.saved && !liveIsOurs) {
+        saved.saved = false;
+        saved.originalPtr = nullptr;
+        saved.originalSize = 0;
+        saved.originalHigh = 0;
+    }
+}
+
+// Only restore a slot that still points to a buffer this DLL published. If the bank
+// already reloaded or the slot was already restored, leave the live pointer alone and
+// clear saved state.
+inline SlotDecision PlanRestoreLive(SavedSlot& saved, bool liveIsOurs) {
+    if (!saved.saved) {
+        return SlotDecision();
+    }
+    if (!liveIsOurs) {
+        saved.saved = false;
+        saved.originalPtr = nullptr;
+        saved.originalSize = 0;
+        saved.originalHigh = 0;
+        return SlotDecision();
+    }
+    return PlanRestore(saved);
 }
 
 inline void ApplyDecision(LiveSlot& live, const SlotDecision& decision) {
@@ -465,6 +497,102 @@ inline std::vector<BlockFreePlan> PlanDetachFrees(
         ApplyDecision(live[i], decision);
     }
     return PlanBlockFrees(blocks, blockCount, live, slotCount, complete);
+}
+
+// Contiguous slab allocator helpers for race-free Hook_GameFree ownership checks.
+inline std::size_t AlignUp16(std::size_t n) {
+    return (n + 15u) & ~static_cast<std::size_t>(15u);
+}
+
+struct SlabRange {
+    std::uintptr_t base = 0;
+    std::size_t size = 0;
+};
+
+inline bool IsInSlabs(const void* block, const SlabRange* slabs, std::size_t count) {
+    if (!block || !slabs || count == 0) {
+        return false;
+    }
+    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(block);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (addr >= slabs[i].base && (addr - slabs[i].base) < slabs[i].size) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline GameFreeAction PlanGameFreeSlab(const void* block, const SlabRange* slabs, std::size_t count) {
+    return IsInSlabs(block, slabs, count) ? GameFreeAction::Skip : GameFreeAction::Call;
+}
+
+// Active-voice refcount safety check for Shutdown slab freeing.
+struct SlotShutdownState {
+    bool entryFound = false;
+    bool saved = false;
+    void* livePtr = nullptr;
+    std::uint32_t numSources = 0;
+    std::uint32_t refCount = 0;
+};
+
+inline bool CanFreeSlabsOnShutdown(
+    const SlabRange* slabs,
+    std::size_t slabCount,
+    const SlotShutdownState* slots,
+    std::size_t slotCount,
+    bool mediaIndexReadable)
+{
+    if (!mediaIndexReadable || !slabs || slabCount == 0) {
+        return false;
+    }
+    for (std::size_t i = 0; i < slotCount; ++i) {
+        const SlotShutdownState& s = slots[i];
+        if (!s.entryFound) {
+            if (s.saved) {
+                return false;
+            }
+            continue;
+        }
+        if (IsInSlabs(s.livePtr, slabs, slabCount)) {
+            return false;
+        }
+        // Any active playing voice holds a refcount above the bank source count.
+        if (s.refCount > s.numSources) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Per-file metadata stamp for Option C dirty-pack reload checks.
+struct PackFileStamp {
+    std::string fileName;
+    std::uint64_t fileSize = 0;
+    std::uint32_t writeTimeLow = 0;
+    std::uint32_t writeTimeHigh = 0;
+};
+
+inline bool PackStampLess(const PackFileStamp& a, const PackFileStamp& b) {
+    return FileNameLess(a.fileName, b.fileName);
+}
+
+inline bool PackStampsEqual(
+    const std::vector<PackFileStamp>& a,
+    const std::vector<PackFileStamp>& b)
+{
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (a[i].fileName != b[i].fileName
+            || a[i].fileSize != b[i].fileSize
+            || a[i].writeTimeLow != b[i].writeTimeLow
+            || a[i].writeTimeHigh != b[i].writeTimeHigh)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace ral

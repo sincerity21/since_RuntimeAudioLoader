@@ -2,6 +2,7 @@
 
 #include "../src/config.h"
 #include "../src/cues.h"
+#include "../src/game_rva.h"
 #include "../src/pack_cache.h"
 #include "../src/wav_bank.h"
 
@@ -127,7 +128,7 @@ void TestBothForms() {
 void TestSectionSplitAndPrecedence() {
     const std::string text =
         "[General]\n"
-        "VerboseLogging = 0\n"
+        "VerboseLog = 0\n"
         "[ F18F ]\n"
         "Pack = \"Hornet.BNK\" ; comment\n"
         "[+103]\n"
@@ -142,10 +143,11 @@ void TestSectionSplitAndPrecedence() {
     CHECK(!cfg.verboseLogging);
     CHECK(cfg.warnings.empty());
     CHECK(ral::AssignmentCount(cfg) == 4);
-    // Re-entering [f18f] appends; PlaneID 103 was created later so it wins when both match.
+    // Re-entering [f18f] appends; mixed [f18f] and [103] merge in INI load/line order.
     ExpectStack(cfg, "f18f", -1, { "hornet", "shared" });
     ExpectPack(cfg, "f18f", -1, "hornet");
-    ExpectPack(cfg, "f18f", 103, "viper");
+    ExpectStack(cfg, "f18f", 103, { "hornet", "viper", "shared" });
+    ExpectPack(cfg, "f18f", 103, "hornet");
     ExpectPack(cfg, nullptr, 103, "viper");
     ExpectPack(cfg, "103abc", -1, "other");
     ExpectPack(cfg, "F15_MTD", -1, "mudhen");
@@ -157,8 +159,8 @@ void TestSectionSplitAndPrecedence() {
         "[f18f]\n"
         "Pack = hornet\n";
     const ral::Config laterString = ral::ParseIniText(flipped);
-    ExpectPack(laterString, "f18f", 103, "hornet");
-    ExpectStack(laterString, "f18f", 103, { "hornet" });
+    ExpectPack(laterString, "f18f", 103, "viper");
+    ExpectStack(laterString, "f18f", 103, { "viper", "hornet" });
 
     const ral::Config onlyString = ral::ParseIniText("[f18f]\nPack = hornet\n");
     CHECK(ral::AssignmentCount(onlyString) == 1);
@@ -167,10 +169,36 @@ void TestSectionSplitAndPrecedence() {
     Pass("SectionSplitAndPrecedence");
 }
 
+void TestMixedPlaneStringAndIdDropIns() {
+    std::vector<ral::NamedIni> files;
+    ral::NamedIni shared;
+    shared.fileName = "00_shared.ini";
+    shared.text = "[All]\nPack = shared_alerts\n";
+    ral::NamedIni hornetBase;
+    hornetBase.fileName = "01_hornet.ini";
+    hornetBase.text = "[f18f]\nPack = hornet_base\n";
+    ral::NamedIni hornetNum;
+    hornetNum.fileName = "02_numeric.ini";
+    hornetNum.text = "[103]\nPack = hornet_base\nPack = hornet_103\n";
+    ral::NamedIni hornetLate;
+    hornetLate.fileName = "~99_override.ini";
+    hornetLate.text = "[f18f]\nPack = hornet_override\n";
+    files.push_back(hornetLate);
+    files.push_back(hornetNum);
+    files.push_back(hornetBase);
+    files.push_back(shared);
+
+    const ral::Config cfg = ral::LoadPackMap("", files);
+    ExpectStack(cfg, "f18f", 103, { "shared_alerts", "hornet_base", "hornet_103", "hornet_override" });
+    ExpectStack(cfg, "f18f", -1, { "shared_alerts", "hornet_base", "hornet_override" });
+    ExpectStack(cfg, nullptr, 103, { "shared_alerts", "hornet_base", "hornet_103" });
+    Pass("MixedPlaneStringAndIdDropIns");
+}
+
 void TestRejects() {
     const std::string text =
         "Pack = hornet\n"
-        "VerboseLogging = maybe\n"
+        "VerboseLog = maybe\n"
         "[f18f]\n"
         "Pack = hornet\n"
         "Pack = ../game_se\n"
@@ -190,7 +218,7 @@ void TestRejects() {
         "Pack = hornet.bnk.bnk\n";
     const ral::Config cfg = ral::ParseIniText(text);
     CHECK(HasWarning(cfg, "Pack ignored outside [All] or a plane section"));
-    CHECK(HasWarning(cfg, "unrecognized VerboseLogging"));
+    CHECK(HasWarning(cfg, "unrecognized VerboseLog"));
     CHECK(HasWarning(cfg, "invalid Pack in [f18f]"));
     CHECK(HasWarning(cfg, "ignored key bank in [f18f]"));
     CHECK(HasWarning(cfg, "unusable PlaneID [-3]"));
@@ -231,7 +259,7 @@ void TestConfigsOrder() {
     laterF18.text = "[f18f]\nPack = late\n";
     ral::NamedIni earlierF18;
     earlierF18.fileName = "a.ini";
-    earlierF18.text = "[f18f]\nPack = viper\n[General]\nVerboseLogging = 1\n";
+    earlierF18.text = "[f18f]\nPack = viper\n[General]\nVerboseLog = 1\n";
     ral::NamedIni ten;
     ten.fileName = "10.ini";
     ten.text = "[5]\nPack = hornet\n";
@@ -252,10 +280,15 @@ void TestConfigsOrder() {
     files.push_back(earlierF18);
 
     const ral::Config cfg = ral::LoadPackMap(
-        "[General]\nVerboseLogging = 0\n[f18f]\nPack = shared\n",
+        "[General]\nVerboseLog = 0\n[f18f]\nPack = shared\n",
         files);
     CHECK(!cfg.verboseLogging);
-    CHECK(HasWarning(cfg, "VerboseLogging ignored in a configs file"));
+    CHECK(HasWarning(cfg, "VerboseLog ignored in a configs file"));
+
+    // Clean break: legacy VerboseLogging in main INI warns and leaves VerboseLog at default.
+    const ral::Config legacyCfg = ral::ParseIniText("[General]\nVerboseLogging = 0\n");
+    CHECK(legacyCfg.verboseLogging);
+    CHECK(HasWarning(legacyCfg, "Outdated RuntimeAudioLoader.ini key 'VerboseLogging'"));
     // main shared + a.ini viper + f18f.ini hornet + m.ini late; QueryPack is the first entry.
     ExpectStack(cfg, "f18f", -1, { "shared", "viper", "hornet", "late" });
     ExpectPack(cfg, "f18f", -1, "shared");
@@ -460,12 +493,22 @@ void TestAlertNameAndOnce() {
     CHECK(EventIsAlert(L"HUD_ALERT_OUT_OF_AREA_Stop"));
     CHECK(EventIsAlert(L"DLC_HUD_MISL_ALERT_CAUTION_STEALTH_Play"));
     CHECK(EventIsAlert(L"DLC_HUD_ALERT_EX01_NOISE_Play"));
+    CHECK(EventIsAlert(L"MachineV_0001_Play"));
+    CHECK(EventIsAlert(L"MachineV_0001_Stop"));
+    CHECK(EventIsAlert(L"MachineV_0002_Play"));
+    CHECK(EventIsAlert(L"MachineV_0003_Play"));
+    CHECK(EventIsAlert(L"MachineV_0004_Play"));
+    CHECK(EventIsAlert(L"MachineV_0005_Play"));
+    CHECK(EventIsAlert(L"MachineV_0005_Stop"));
+    CHECK(EventIsAlert(L"MachineV_0006_Play"));
     CHECK(ral::IsAlertEventName(L"HUD_MISL_ALERT_WARNING_Play", 28));
 
     CHECK(!EventIsAlert(L"HUD_MISL1_SEEKER_Play"));
     CHECK(!EventIsAlert(L"HUD_MISL2_LOCKON_Stop"));
     CHECK(!EventIsAlert(L"HUD_ALERT_SEEKER_Play"));
     CHECK(!EventIsAlert(L"hud_misl_alert_warning_play"));
+    CHECK(!EventIsAlert(L"machinev_0006_play"));
+    CHECK(!EventIsAlert(L"MachineV"));
     CHECK(!EventIsAlert(L"EHUDLoopingMachineVoiceType::MISSILE_ALERT"));
     CHECK(!ral::IsAlertEventName(nullptr, 4));
     CHECK(!ral::IsAlertEventName(L"", 0));
@@ -486,13 +529,21 @@ void TestMediaFileNames() {
     CHECK(ral::ParseMediaFileName("771_833713726.wav", id) && id == 833713726u);
     CHECK(ral::ParseMediaFileName("a_0.wav", id) && id == 0u);
     CHECK(ral::ParseMediaFileName("configs/viper/102_116194437.wav", id) && id == 116194437u);
+    CHECK(ral::ParseMediaFileName("43_43281343.wem", id) && id == 43281343u);
+    CHECK(ral::ParseMediaFileName("PULL_UP_43281343.WEM", id) && id == 43281343u);
+    CHECK(ral::ParseMediaFileName("configs/viper/102_116194437.wem", id) && id == 116194437u);
 
     CHECK(!ral::ParseMediaFileName("pull_up.wav", id));
     CHECK(!ral::ParseMediaFileName("danger_chime.wav", id));
     CHECK(!ral::ParseMediaFileName("43_43281343.wav.bak", id));
+    CHECK(!ral::ParseMediaFileName("43_43281343.ogg", id));
+    CHECK(!ral::ParseMediaFileName("43_43281343.mp3", id));
     CHECK(!ral::ParseMediaFileName("43_.wav", id));
+    CHECK(!ral::ParseMediaFileName("43_.wem", id));
     CHECK(!ral::ParseMediaFileName("_43281343.wav", id));
+    CHECK(!ral::ParseMediaFileName("_43281343.wem", id));
     CHECK(!ral::ParseMediaFileName("43_43281343x.wav", id));
+    CHECK(!ral::ParseMediaFileName("43_4294967296.wem", id));
     CHECK(!ral::ParseMediaFileName("43_43281343", id));
     CHECK(!ral::ParseMediaFileName("", id));
 
@@ -500,16 +551,20 @@ void TestMediaFileNames() {
     names.push_back("z_10.wav");
     names.push_back("a_10.wav");
     names.push_back("b_20.wav");
+    names.push_back("10_555.wem");
+    names.push_back("10_555.wav");
     names.push_back("junk.wav");
-    names.push_back("no_id_here.wav");
+    names.push_back("no_id_here.wem");
     std::vector<std::string> skipped;
     std::vector<std::string> dups;
     const std::vector<ral::CueFile> cues = ral::DiscoverPackFiles(names, &skipped, &dups);
-    CHECK(cues.size() == 2);
-    CHECK(cues[0].mediaId == 10u);
-    CHECK(cues[0].fileName == "z_10.wav");
-    CHECK(cues[1].mediaId == 20u);
-    CHECK(!dups.empty());
+    CHECK(cues.size() == 3);
+    CHECK(cues[0].mediaId == 555u);
+    CHECK(cues[0].fileName == "10_555.wem");
+    CHECK(cues[1].mediaId == 10u);
+    CHECK(cues[1].fileName == "z_10.wav");
+    CHECK(cues[2].mediaId == 20u);
+    CHECK(dups.size() == 2);
     CHECK(skipped.size() == 2);
     CHECK(ral::WwiseChannelConfig(1) == 0x4101u);
     CHECK(ral::WwiseChannelConfig(2) == 0x3102u);
@@ -617,10 +672,147 @@ std::string VanillaWavPath() {
     return "D:\\Modding\\ACE7\\(PROJECT)\\since_RWRAlertLoader\\extracted\\vanilla_wav\\06EA9485.wav";
 }
 
+std::vector<std::uint8_t> MakeWwiseBankPcm(
+    int channels,
+    int rate,
+    const std::vector<std::uint8_t>& pcm)
+{
+    std::vector<std::uint8_t> body;
+    AppendText(body, "fmt ");
+    Push32(body, 24u);
+    Push16(body, 0xFFFEu);
+    Push16(body, static_cast<std::uint16_t>(channels));
+    Push32(body, static_cast<std::uint32_t>(rate));
+    Push32(body, static_cast<std::uint32_t>(rate * channels * 2));
+    Push16(body, static_cast<std::uint16_t>(channels * 2));
+    Push16(body, 16u);
+    Push16(body, 6u);
+    Push16(body, 0u);
+    Push32(body, ral::WwiseChannelConfig(static_cast<unsigned>(channels)));
+    AppendText(body, "JUNK");
+    Push32(body, 4u);
+    Push32(body, 0u);
+    AppendText(body, "data");
+    Push32(body, static_cast<std::uint32_t>(pcm.size()));
+    body.insert(body.end(), pcm.begin(), pcm.end());
+
+    std::vector<std::uint8_t> out;
+    AppendText(out, "RIFF");
+    Push32(out, static_cast<std::uint32_t>(4u + body.size()));
+    AppendText(out, "WAVE");
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+std::vector<std::uint8_t> MakeExtensibleWav(
+    int channels,
+    int rate,
+    int bits,
+    const std::uint8_t subformatGuid[16],
+    const std::vector<std::uint8_t>& pcm)
+{
+    const int align = channels * (bits / 8);
+    std::vector<std::uint8_t> body;
+    AppendText(body, "fmt ");
+    Push32(body, 40u);
+    Push16(body, 0xFFFEu);
+    Push16(body, static_cast<std::uint16_t>(channels));
+    Push32(body, static_cast<std::uint32_t>(rate));
+    Push32(body, static_cast<std::uint32_t>(rate * align));
+    Push16(body, static_cast<std::uint16_t>(align));
+    Push16(body, static_cast<std::uint16_t>(bits));
+    Push16(body, 22u);
+    Push16(body, static_cast<std::uint16_t>(bits));
+    Push32(body, (channels == 1) ? 4u : 3u);
+    for (int i = 0; i < 16; ++i) {
+        body.push_back(subformatGuid[i]);
+    }
+    AppendText(body, "data");
+    Push32(body, static_cast<std::uint32_t>(pcm.size()));
+    body.insert(body.end(), pcm.begin(), pcm.end());
+
+    std::vector<std::uint8_t> out;
+    AppendText(out, "RIFF");
+    Push32(out, static_cast<std::uint32_t>(4u + body.size()));
+    AppendText(out, "WAVE");
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+std::vector<std::uint8_t> MakePcmWavWithSmpl(
+    int channels,
+    int rate,
+    const std::vector<std::uint8_t>& pcm,
+    const std::vector<std::uint8_t>& smplPayload)
+{
+    std::vector<std::uint8_t> body;
+    AppendText(body, "fmt ");
+    Push32(body, 16u);
+    Push16(body, 1u);
+    Push16(body, static_cast<std::uint16_t>(channels));
+    Push32(body, static_cast<std::uint32_t>(rate));
+    Push32(body, static_cast<std::uint32_t>(rate * channels * 2));
+    Push16(body, static_cast<std::uint16_t>(channels * 2));
+    Push16(body, 16u);
+    AppendText(body, "smpl");
+    Push32(body, static_cast<std::uint32_t>(smplPayload.size()));
+    body.insert(body.end(), smplPayload.begin(), smplPayload.end());
+    if ((smplPayload.size() & 1u) != 0) {
+        body.push_back(0u);
+    }
+    AppendText(body, "data");
+    Push32(body, static_cast<std::uint32_t>(pcm.size()));
+    body.insert(body.end(), pcm.begin(), pcm.end());
+
+    std::vector<std::uint8_t> out;
+    AppendText(out, "RIFF");
+    Push32(out, static_cast<std::uint32_t>(4u + body.size()));
+    AppendText(out, "WAVE");
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+std::vector<std::uint8_t> MakeWwiseCompressed(
+    std::uint16_t tag,
+    std::uint32_t fmtSize,
+    int channels,
+    int rate,
+    const std::vector<std::uint8_t>& payload)
+{
+    std::vector<std::uint8_t> body;
+    AppendText(body, "fmt ");
+    Push32(body, fmtSize);
+    Push16(body, tag);
+    Push16(body, static_cast<std::uint16_t>(channels));
+    Push32(body, static_cast<std::uint32_t>(rate));
+    Push32(body, static_cast<std::uint32_t>(rate * channels));
+    Push16(body, 0u);
+    Push16(body, 0u);
+    if (fmtSize >= 18u) {
+        Push16(body, static_cast<std::uint16_t>(fmtSize - 18u));
+        for (std::uint32_t i = 18u; i < fmtSize; ++i) {
+            body.push_back(static_cast<std::uint8_t>(i & 0xFFu));
+        }
+    }
+    AppendText(body, "data");
+    Push32(body, static_cast<std::uint32_t>(payload.size()));
+    body.insert(body.end(), payload.begin(), payload.end());
+
+    std::vector<std::uint8_t> out;
+    AppendText(out, "RIFF");
+    Push32(out, static_cast<std::uint32_t>(4u + body.size()));
+    AppendText(out, "WAVE");
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
 void TestWavBankLayout() {
     const std::vector<std::uint8_t> stereo = { 0x00, 0x01, 0xFF, 0x7F, 0x10, 0x20, 0x30, 0x40 };
     const std::vector<std::uint8_t> stereoWav = MakePcmWav(2, 44100, stereo, false);
-    CheckBankLayout(ral::PrepareBankMedia(stereoWav.data(), stereoWav.size()), 2, 44100, stereo);
+    const ral::BankMedia stereoWrapped = ral::PrepareBankMedia(stereoWav.data(), stereoWav.size());
+    CheckBankLayout(stereoWrapped, 2, 44100, stereo);
+    CHECK(stereoWrapped.codec == ral::BankCodec::PcmWrapped);
+    CHECK(!stereoWrapped.hasSmpl);
 
     const std::vector<std::uint8_t> mono = { 0x34, 0x12, 0x78, 0x56 };
     const std::vector<std::uint8_t> monoWav = MakePcmWav(1, 22050, mono, true);
@@ -628,27 +820,105 @@ void TestWavBankLayout() {
     CheckBankLayout(wrapped, 1, 22050, mono);
     CHECK(wrapped.reason.empty());
 
-    std::vector<std::uint8_t> bank;
-    AppendText(bank, "RIFF");
-    Push32(bank, 0u);
-    AppendText(bank, "WAVEfmt ");
-    Push32(bank, 16u);
-    Push16(bank, 0xFFFEu);
-    Push16(bank, 2u);
-    Push32(bank, 44100u);
-    Push32(bank, 176400u);
-    Push16(bank, 4u);
-    Push16(bank, 16u);
-    AppendText(bank, "data");
-    Push32(bank, 2u);
-    bank.push_back(0xABu);
-    bank.push_back(0xCDu);
-    bank.push_back(0xEEu);
+    // Valid 24-byte Wwise 0xFFFE bank PCM passes through unchanged.
+    const std::vector<std::uint8_t> bank = MakeWwiseBankPcm(2, 44100, stereo);
     const ral::BankMedia same = ral::PrepareBankMedia(bank.data(), bank.size());
     CHECK(same.kind == ral::BankKind::Unchanged);
+    CHECK(same.codec == ral::BankCodec::BankPcm);
     CHECK(same.bytes == bank);
     CHECK(same.sampleRate == 44100);
     CHECK(same.channelCount == 2);
+
+    // Truncated 16-byte 0xFFFE fmt chunk MUST be rejected (Wwise AkFileParser reads [fmt+0x14]).
+    std::vector<std::uint8_t> shortFffe;
+    AppendText(shortFffe, "RIFF");
+    Push32(shortFffe, 0u);
+    AppendText(shortFffe, "WAVEfmt ");
+    Push32(shortFffe, 16u);
+    Push16(shortFffe, 0xFFFEu);
+    Push16(shortFffe, 2u);
+    Push32(shortFffe, 44100u);
+    Push32(shortFffe, 176400u);
+    Push16(shortFffe, 4u);
+    Push16(shortFffe, 16u);
+    AppendText(shortFffe, "data");
+    Push32(shortFffe, 4u);
+    Push32(shortFffe, 0x11223344u);
+    const ral::BankMedia badFffe = ral::PrepareBankMedia(shortFffe.data(), shortFffe.size());
+    CHECK(badFffe.kind == ral::BankKind::Rejected);
+
+    // Standard 40-byte Windows 16-bit WAVE_FORMAT_EXTENSIBLE PCM wraps into 24-byte Wwise PCM.
+    static const std::uint8_t kPcmGuid[16] = {
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+        0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+    };
+    static const std::uint8_t kFloatGuid[16] = {
+        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+        0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+    };
+    const std::vector<std::uint8_t> ext16 = MakeExtensibleWav(2, 44100, 16, kPcmGuid, stereo);
+    const ral::BankMedia ext16Media = ral::PrepareBankMedia(ext16.data(), ext16.size());
+    CheckBankLayout(ext16Media, 2, 44100, stereo);
+    CHECK(ext16Media.codec == ral::BankCodec::PcmWrapped);
+
+    const std::vector<std::uint8_t> pcm24 = { 1, 2, 3, 4, 5, 6 };
+    const std::vector<std::uint8_t> ext24 = MakeExtensibleWav(1, 44100, 24, kPcmGuid, pcm24);
+    CHECK(ral::PrepareBankMedia(ext24.data(), ext24.size()).kind == ral::BankKind::Rejected);
+
+    const std::vector<std::uint8_t> pcmFloat = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    const std::vector<std::uint8_t> extFloat = MakeExtensibleWav(1, 44100, 32, kFloatGuid, pcmFloat);
+    CHECK(ral::PrepareBankMedia(extFloat.data(), extFloat.size()).kind == ral::BankKind::Rejected);
+
+    // smpl loop chunk preservation (both even 60-byte and odd 61-byte payload).
+    std::vector<std::uint8_t> smplEven(60u, 0u);
+    smplEven[28] = 1u; // cSampleLoops = 1
+    smplEven[44] = 0x10u; // loop start
+    smplEven[48] = 0x20u; // loop end
+    const std::vector<std::uint8_t> loopWavEven = MakePcmWavWithSmpl(1, 22050, mono, smplEven);
+    const ral::BankMedia loopEven = ral::PrepareBankMedia(loopWavEven.data(), loopWavEven.size());
+    CHECK(loopEven.kind == ral::BankKind::Wrapped);
+    CHECK(loopEven.codec == ral::BankCodec::PcmWrapped);
+    CHECK(loopEven.hasSmpl);
+    CHECK(loopEven.bytes.size() == 64u + 8u + smplEven.size() + mono.size());
+    CHECK(Le32At(loopEven.bytes, 4) == static_cast<std::uint32_t>(loopEven.bytes.size() - 8u));
+    CHECK(std::memcmp(loopEven.bytes.data() + 56, "smpl", 4) == 0);
+    CHECK(Le32At(loopEven.bytes, 60) == static_cast<std::uint32_t>(smplEven.size()));
+    CHECK(std::memcmp(loopEven.bytes.data() + 64, smplEven.data(), smplEven.size()) == 0);
+    CHECK(std::memcmp(loopEven.bytes.data() + 64 + smplEven.size(), "data", 4) == 0);
+    CHECK(std::memcmp(loopEven.bytes.data() + 64 + smplEven.size() + 8, mono.data(), mono.size()) == 0);
+
+    std::vector<std::uint8_t> smplOdd(61u, 0x5Au);
+    const std::vector<std::uint8_t> loopWavOdd = MakePcmWavWithSmpl(1, 22050, mono, smplOdd);
+    const ral::BankMedia loopOdd = ral::PrepareBankMedia(loopWavOdd.data(), loopWavOdd.size());
+    CHECK(loopOdd.kind == ral::BankKind::Wrapped);
+    CHECK(loopOdd.hasSmpl);
+    CHECK(loopOdd.bytes.size() == 64u + 8u + smplOdd.size() + 1u + mono.size());
+    CHECK(Le32At(loopOdd.bytes, 4) == static_cast<std::uint32_t>(loopOdd.bytes.size() - 8u));
+    CHECK(loopOdd.bytes[64u + smplOdd.size()] == 0u);
+    CHECK(std::memcmp(loopOdd.bytes.data() + 64 + smplOdd.size() + 1, "data", 4) == 0);
+    CHECK(std::memcmp(loopOdd.bytes.data() + 64 + smplOdd.size() + 9, mono.data(), mono.size()) == 0);
+
+    // Wwise Vorbis (0xFFFF) and ADPCM (0x0002) with fmt >= 24 B pass through unchanged.
+    const std::vector<std::uint8_t> vorbisPayload = { 0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02 };
+    const std::vector<std::uint8_t> vorbisWem = MakeWwiseCompressed(0xFFFFu, 66u, 2, 48000, vorbisPayload);
+    const ral::BankMedia vorbisMedia = ral::PrepareBankMedia(vorbisWem.data(), vorbisWem.size());
+    CHECK(vorbisMedia.kind == ral::BankKind::Unchanged);
+    CHECK(vorbisMedia.codec == ral::BankCodec::BankVorbis);
+    CHECK(vorbisMedia.sampleRate == 48000);
+    CHECK(vorbisMedia.channelCount == 2);
+    CHECK(vorbisMedia.bytes == vorbisWem);
+
+    const std::vector<std::uint8_t> adpcmWem = MakeWwiseCompressed(0x0002u, 24u, 1, 22050, vorbisPayload);
+    const ral::BankMedia adpcmValid = ral::PrepareBankMedia(adpcmWem.data(), adpcmWem.size());
+    CHECK(adpcmValid.kind == ral::BankKind::Unchanged);
+    CHECK(adpcmValid.codec == ral::BankCodec::BankAdpcm);
+    CHECK(adpcmValid.sampleRate == 22050);
+    CHECK(adpcmValid.channelCount == 1);
+    CHECK(adpcmValid.bytes == adpcmWem);
+
+    // Truncated <24-byte Vorbis / ADPCM must be rejected.
+    const std::vector<std::uint8_t> shortVorbis = MakeWwiseCompressed(0xFFFFu, 16u, 2, 48000, vorbisPayload);
+    CHECK(ral::PrepareBankMedia(shortVorbis.data(), shortVorbis.size()).kind == ral::BankKind::Rejected);
 
     const std::uint8_t garbage[] = { 1, 2, 3, 4 };
     const ral::BankMedia junk = ral::PrepareBankMedia(garbage, sizeof(garbage));
@@ -725,21 +995,7 @@ void TestPreloadMatchesAlertWrap() {
     const std::vector<std::uint8_t> stereoWav = MakePcmWav(2, 44100, stereoPcm, false);
     const std::vector<std::uint8_t> vanilla = LoadVanillaDanger();
 
-    std::vector<std::uint8_t> bank;
-    AppendText(bank, "RIFF");
-    Push32(bank, 0u);
-    AppendText(bank, "WAVEfmt ");
-    Push32(bank, 16u);
-    Push16(bank, 0xFFFEu);
-    Push16(bank, 1u);
-    Push32(bank, 22050u);
-    Push32(bank, 44100u);
-    Push16(bank, 2u);
-    Push16(bank, 16u);
-    AppendText(bank, "data");
-    Push32(bank, 2u);
-    bank.push_back(0x11u);
-    bank.push_back(0x22u);
+    const std::vector<std::uint8_t> bank = MakeWwiseBankPcm(1, 22050, monoPcm);
 
     std::vector<ral::CueFile> list;
     ral::CueFile terrain;
@@ -1011,12 +1267,230 @@ void TestGameFreeSkipsPublishedBlock() {
     Pass("GameFreeSkipsPublishedBlock");
 }
 
+void TestBankReloadSlotSafety() {
+    alignas(16) static unsigned char stock1[8] = { 1 };
+    alignas(16) static unsigned char stock2[8] = { 2 };
+    alignas(16) static unsigned char packA[16] = { 3 };
+    alignas(16) static unsigned char packB[16] = { 4 };
+
+    ral::SavedSlot saved;
+    ral::LiveSlot live;
+    live.ptr = stock1;
+    live.size = 100;
+    live.high = 7;
+
+    // First publish captures stock1.
+    ral::RefreshSavedOnBankReload(saved, false);
+    const ral::SlotDecision pubA = ral::PlanPublish(saved, live, packA, 16u, 16u);
+    CHECK(pubA.action == ral::SlotAction::Publish);
+    ral::ApplyDecision(live, pubA);
+    CHECK(saved.saved && saved.originalPtr == stock1 && saved.originalSize == 100 && saved.originalHigh == 7);
+    CHECK(live.ptr == packA && live.size == 16);
+
+    // Switching to packB while live still points to packA (ours) keeps stock1 as original.
+    ral::RefreshSavedOnBankReload(saved, true);
+    const ral::SlotDecision pubB = ral::PlanPublish(saved, live, packB, 16u, 16u);
+    CHECK(pubB.action == ral::SlotAction::Publish);
+    ral::ApplyDecision(live, pubB);
+    CHECK(saved.saved && saved.originalPtr == stock1 && saved.originalSize == 100);
+    CHECK(live.ptr == packB);
+
+    // Simulated bank reload replaces live slot with stock2 (not ours):
+    // PlanRestoreLive must NOT overwrite stock2 with stale stock1, and must clear saved.
+    live.ptr = stock2;
+    live.size = 200;
+    live.high = 9;
+    const ral::SlotDecision skipRestore = ral::PlanRestoreLive(saved, false);
+    CHECK(skipRestore.action == ral::SlotAction::Leave);
+    CHECK(!saved.saved);
+    CHECK(live.ptr == stock2 && live.size == 200 && live.high == 9);
+
+    // Next publish after bank reload captures fresh stock2 as original.
+    ral::RefreshSavedOnBankReload(saved, false);
+    const ral::SlotDecision pubAfterReload = ral::PlanPublish(saved, live, packA, 16u, 16u);
+    CHECK(pubAfterReload.action == ral::SlotAction::Publish);
+    ral::ApplyDecision(live, pubAfterReload);
+    CHECK(saved.saved && saved.originalPtr == stock2 && saved.originalSize == 200 && saved.originalHigh == 9);
+
+    // Normal restore while live still points to packA (ours) restores stock2.
+    const ral::SlotDecision normalRestore = ral::PlanRestoreLive(saved, true);
+    CHECK(normalRestore.action == ral::SlotAction::Restore);
+    ral::ApplyDecision(live, normalRestore);
+    CHECK(live.ptr == stock2 && live.size == 200 && live.high == 9);
+    Pass("BankReloadSlotSafety");
+}
+
+void TestSlabRangeAndGameFree() {
+    CHECK(ral::AlignUp16(0u) == 0u);
+    CHECK(ral::AlignUp16(1u) == 16u);
+    CHECK(ral::AlignUp16(15u) == 16u);
+    CHECK(ral::AlignUp16(16u) == 16u);
+    CHECK(ral::AlignUp16(17u) == 32u);
+    CHECK(ral::AlignUp16(64u) == 64u);
+    CHECK(ral::AlignUp16(65u) == 80u);
+
+    ral::SlabRange slabs[2];
+    slabs[0].base = 0x100000u;
+    slabs[0].size = 0x400000u;
+    slabs[1].base = 0x900000u;
+    slabs[1].size = 0x1000u;
+
+    CHECK(!ral::IsInSlabs(nullptr, slabs, 2));
+    CHECK(!ral::IsInSlabs(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x100000u)), nullptr, 2));
+    CHECK(!ral::IsInSlabs(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x100000u)), slabs, 0));
+
+    CHECK(ral::PlanGameFreeSlab(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x0FFFFFu)), slabs, 2) == ral::GameFreeAction::Call);
+    CHECK(ral::PlanGameFreeSlab(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x100000u)), slabs, 2) == ral::GameFreeAction::Skip);
+    CHECK(ral::PlanGameFreeSlab(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x100010u)), slabs, 2) == ral::GameFreeAction::Skip);
+    CHECK(ral::PlanGameFreeSlab(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x4FFFFFu)), slabs, 2) == ral::GameFreeAction::Skip);
+    CHECK(ral::PlanGameFreeSlab(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x500000u)), slabs, 2) == ral::GameFreeAction::Call);
+
+    CHECK(ral::PlanGameFreeSlab(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x8FFFFFu)), slabs, 2) == ral::GameFreeAction::Call);
+    CHECK(ral::PlanGameFreeSlab(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x900000u)), slabs, 2) == ral::GameFreeAction::Skip);
+    CHECK(ral::PlanGameFreeSlab(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x900FFFu)), slabs, 2) == ral::GameFreeAction::Skip);
+    CHECK(ral::PlanGameFreeSlab(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x901000u)), slabs, 2) == ral::GameFreeAction::Call);
+    Pass("SlabRangeAndGameFree");
+}
+
+void TestShutdownRefCountSafety() {
+    ral::SlabRange slab;
+    slab.base = 0x200000u;
+    slab.size = 0x10000u;
+
+    ral::SlotShutdownState clean[2];
+    clean[0].entryFound = true;
+    clean[0].saved = false;
+    clean[0].livePtr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x800000u));
+    clean[0].numSources = 1;
+    clean[0].refCount = 1;
+    clean[1].entryFound = true;
+    clean[1].saved = false;
+    clean[1].livePtr = nullptr;
+    clean[1].numSources = 0;
+    clean[1].refCount = 0;
+    CHECK(ral::CanFreeSlabsOnShutdown(&slab, 1, clean, 2, true));
+    CHECK(!ral::CanFreeSlabsOnShutdown(&slab, 1, clean, 2, false));
+    CHECK(!ral::CanFreeSlabsOnShutdown(&slab, 0, clean, 2, true));
+
+    // Active playing voice (refCount > numSources) blocks slab free.
+    ral::SlotShutdownState activeVoice = clean[0];
+    activeVoice.refCount = 2;
+    CHECK(!ral::CanFreeSlabsOnShutdown(&slab, 1, &activeVoice, 1, true));
+
+    // Slot still pointing inside our slab blocks slab free.
+    ral::SlotShutdownState stillInSlab = clean[0];
+    stillInSlab.livePtr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x200040u));
+    CHECK(!ral::CanFreeSlabsOnShutdown(&slab, 1, &stillInSlab, 1, true));
+
+    // Missing saved slot blocks slab free; missing unsaved slot does not.
+    ral::SlotShutdownState missingSaved;
+    missingSaved.entryFound = false;
+    missingSaved.saved = true;
+    CHECK(!ral::CanFreeSlabsOnShutdown(&slab, 1, &missingSaved, 1, true));
+
+    ral::SlotShutdownState missingUnsaved;
+    missingUnsaved.entryFound = false;
+    missingUnsaved.saved = false;
+    CHECK(ral::CanFreeSlabsOnShutdown(&slab, 1, &missingUnsaved, 1, true));
+    Pass("ShutdownRefCountSafety");
+}
+
+void TestPackFileStampsDirtyCheck() {
+    ral::PackFileStamp a;
+    a.fileName = "10_555.wav";
+    a.fileSize = 4096;
+    a.writeTimeLow = 100;
+    a.writeTimeHigh = 200;
+
+    ral::PackFileStamp b;
+    b.fileName = "10_555.wem";
+    b.fileSize = 2048;
+    b.writeTimeLow = 300;
+    b.writeTimeHigh = 400;
+
+    CHECK(ral::PackStampLess(a, b));
+    CHECK(!ral::PackStampLess(b, a));
+
+    std::vector<ral::PackFileStamp> v1 = { a, b };
+    std::vector<ral::PackFileStamp> v2 = { a, b };
+    CHECK(ral::PackStampsEqual(v1, v2));
+
+    v2[0].fileSize = 4097;
+    CHECK(!ral::PackStampsEqual(v1, v2));
+    v2 = v1;
+    v2[1].writeTimeLow = 301;
+    CHECK(!ral::PackStampsEqual(v1, v2));
+    v2 = v1;
+    v2[1].writeTimeHigh = 401;
+    CHECK(!ral::PackStampsEqual(v1, v2));
+    v2 = v1;
+    v2[0].fileName = "11_555.wav";
+    CHECK(!ral::PackStampsEqual(v1, v2));
+    v2 = v1;
+    v2.pop_back();
+    CHECK(!ral::PackStampsEqual(v1, v2));
+    Pass("PackFileStampsDirtyCheck");
+}
+
+void CheckImageBytes(
+    const std::vector<std::uint8_t>& image,
+    std::uint32_t rva,
+    const std::uint8_t* expected,
+    std::size_t len)
+{
+    CHECK(static_cast<std::size_t>(rva) + len <= image.size());
+    if (static_cast<std::size_t>(rva) + len <= image.size()) {
+        CHECK(std::memcmp(image.data() + rva, expected, len) == 0);
+    }
+}
+
+void TestReferenceImagePrologues(const char* imagePath) {
+    std::ifstream ifs(imagePath, std::ios::binary);
+    CHECK(ifs.is_open());
+    if (!ifs.is_open()) {
+        return;
+    }
+    ifs.seekg(0, std::ios::end);
+    const std::streamoff length = ifs.tellg();
+    ifs.seekg(0, std::ios::beg);
+    CHECK(length == static_cast<std::streamoff>(rwrgame::kExpectedSizeOfImage));
+    if (length <= 0) {
+        return;
+    }
+    std::vector<std::uint8_t> image(static_cast<std::size_t>(length));
+    ifs.read(reinterpret_cast<char*>(image.data()), length);
+    CHECK(ifs.gcount() == length);
+
+    CHECK(image.size() >= 0x400u);
+    CHECK(image[0] == 'M' && image[1] == 'Z');
+    const std::uint32_t peOff = Le32At(image, 0x3Cu);
+    CHECK(peOff >= 0x40u && peOff <= 0x1000u && peOff + 0x108u <= image.size());
+    if (peOff + 0x108u <= image.size()) {
+        CHECK(Le32At(image, peOff) == 0x00004550u);
+        CHECK(Le16At(image, peOff + 4u) == 0x8664u);
+        CHECK(Le32At(image, peOff + 8u) == rwrgame::kExpectedTimeDateStamp);
+        CHECK(Le16At(image, peOff + 24u) == 0x020Bu);
+        CHECK(Le32At(image, peOff + 24u + 56u) == rwrgame::kExpectedSizeOfImage);
+    }
+
+    CheckImageBytes(image, rwrgame::kAlertPost, rwrgame::kAlertPostPrologue, sizeof(rwrgame::kAlertPostPrologue));
+    CheckImageBytes(image, rwrgame::kHudWidgetInit, rwrgame::kHudWidgetInitPrologue, sizeof(rwrgame::kHudWidgetInitPrologue));
+    CheckImageBytes(image, rwrgame::kGameFree, rwrgame::kGameFreePrologue, sizeof(rwrgame::kGameFreePrologue));
+    CheckImageBytes(
+        image,
+        rwrgame::kGameFree + rwrgame::kGameFreeNullEpilogue,
+        rwrgame::kGameFreeNullBytes,
+        sizeof(rwrgame::kGameFreeNullBytes));
+    Pass("ReferenceImagePrologues");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     TestParseIntStrict();
     TestBothForms();
     TestSectionSplitAndPrecedence();
+    TestMixedPlaneStringAndIdDropIns();
     TestRejects();
     TestConfigsOrder();
     TestStackedPacks();
@@ -1029,6 +1503,13 @@ int main() {
     TestPublishPendingHelpers();
     TestDetachLeavesPublishedBuffer();
     TestGameFreeSkipsPublishedBlock();
+    TestBankReloadSlotSafety();
+    TestSlabRangeAndGameFree();
+    TestShutdownRefCountSafety();
+    TestPackFileStampsDirtyCheck();
+    if (argc >= 2 && argv[1] && argv[1][0] != '\0') {
+        TestReferenceImagePrologues(argv[1]);
+    }
     std::printf("Summary: %d test group(s) completed, %d assertion failure(s).\n", g_Groups, g_Failures);
     return (g_Failures == 0) ? 0 : 1;
 }

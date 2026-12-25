@@ -1,8 +1,8 @@
 #include <winver.h>
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION 1,1,0,0
+ PRODUCTVERSION 1,1,0,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -15,13 +15,13 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "sincerity2103"
             VALUE "FileDescription",  "RuntimeAudioLoader - Ace Combat 7 runtime audio pack loader"
-            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "FileVersion",      "1.1.0.0"
             VALUE "InternalName",     "RuntimeAudioLoader.dll"
             VALUE "LegalCopyright",   "Copyright (c) 2026 sincerity2103 (MIT License)"
             VALUE "OriginalFilename", "RuntimeAudioLoader.dll"
             VALUE "ProductName",      "RuntimeAudioLoader"
-            VALUE "ProductVersion",   "1.0.0"
-            VALUE "Comments",         "UE4SS v3 native DLL by sincerity2103. Detours the alert post and publishes id-named wavs into resident media slots."
+            VALUE "ProductVersion",   "1.1.0"
+            VALUE "Comments",         "UE4SS v3 native DLL by sincerity2103. Detours HUD init and sound post to publish id-named .wav/.wem packs into resident Wwise media slots."
         END
     END
     BLOCK "VarFileInfo"

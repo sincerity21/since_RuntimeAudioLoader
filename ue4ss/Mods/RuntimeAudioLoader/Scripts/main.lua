@@ -5,7 +5,7 @@
     1. Load and initialize `RuntimeAudioLoader.dll` via ABI-neutral `luaopen_RuntimeAudioLoader`
        (zero Lua C ABI coupling).
     2. Register UE4SS console commands:
-         runtimeaudioloader_reload — reload RuntimeAudioLoader.ini and rescan configs\*.ini
+         runtimeaudioloader_reload — reload RuntimeAudioLoader.ini, rescan configs\*.ini, and rebuild changed pack folders
          runtimeaudioloader_status — write the recorded pack map to RuntimeAudioLoader.log
 
   This shim does not hook the game.
@@ -50,7 +50,7 @@ if not ok_init then
     return
 end
 
-log("Initialized RuntimeAudioLoader v1.0.0 by sincerity2103 — see RuntimeAudioLoader.log. The alert-post detour is native; this script does not RegisterHook.")
+log("Initialized RuntimeAudioLoader v1.1.0 by sincerity2103 — see RuntimeAudioLoader.log. The HUD init and sound-post detours are native; this script does not RegisterHook.")
 
 local reload_fn = package.loadlib(dll_path, "lua_RuntimeAudioLoader_Reload")
 local status_fn = package.loadlib(dll_path, "lua_RuntimeAudioLoader_Status")
@@ -60,7 +60,7 @@ if type(RegisterConsoleCommandHandler) == "function" then
         pcall(RegisterConsoleCommandHandler, "runtimeaudioloader_reload", function()
             local ok, err = pcall(reload_fn)
             if ok then
-                log("Reloaded RuntimeAudioLoader.ini and configs\\*.ini — see RuntimeAudioLoader.log.")
+                log("Reloaded RuntimeAudioLoader.ini, configs\\*.ini, and checked pack folders for changes — see RuntimeAudioLoader.log.")
             else
                 log("ERROR: runtimeaudioloader_reload failed: " .. tostring(err))
             end

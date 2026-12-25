@@ -1,10 +1,13 @@
 #pragma once
 
-// Bank RIFF the game already plays for these cues: tag 0xFFFE, a 24-byte fmt,
-// 16-bit samples, a JUNK chunk, then data. A tag-0x0001 WAV with a 16-byte fmt
-// is a different layout. A 16-bit PCM file is wrapped into that bank layout.
-// The wrap keeps the file's sample rate and channel count. It does not resample.
-// A RIFF whose fmt tag is already 0xFFFE is copied through unchanged.
+// Bank RIFF formats supported by AC7's Wwise AkFileParser (0x0225488F):
+// - Standard 16-bit PCM WAV (tag 0x0001) and Windows 16-bit WAVE_FORMAT_EXTENSIBLE PCM
+//   (tag 0xFFFE, 40-byte fmt, KSDATAFORMAT_SUBTYPE_PCM) are wrapped into Wwise's 24-byte
+//   0xFFFE bank PCM layout (JUNK + optional preserved smpl loop chunk + data). Sample rate
+//   and channel count are preserved without resampling.
+// - Already-packed Wwise bank RIFFs (.wav or .wem) with 24-byte PCM (tag 0xFFFE, cbSize 6),
+//   Wwise Vorbis (tag 0xFFFF, fmt >= 24 B), or Wwise ADPCM (tag 0x0002, fmt >= 24 B) are
+//   validated and copied through unchanged.
 
 #include <cstddef>
 #include <cstdint>
@@ -20,11 +23,21 @@ enum class BankKind {
     Rejected = 2
 };
 
+enum class BankCodec {
+    Unknown = 0,
+    PcmWrapped = 1,
+    BankPcm = 2,
+    BankVorbis = 3,
+    BankAdpcm = 4
+};
+
 struct BankMedia {
     BankKind kind = BankKind::Rejected;
+    BankCodec codec = BankCodec::Unknown;
     std::vector<std::uint8_t> bytes;
     int sampleRate = 0;
     int channelCount = 0;
+    bool hasSmpl = false;
     std::string reason;
 };
 
@@ -91,11 +104,17 @@ inline BankMedia PrepareBankMedia(const std::uint8_t* data, std::size_t size) {
 
     bool haveFmt = false;
     bool haveData = false;
+    bool haveSmpl = false;
+    std::size_t fmtOff = 0;
+    std::uint32_t fmtSize = 0;
     std::uint16_t tag = 0;
     std::uint16_t channels = 0;
     std::uint32_t rate = 0;
     std::uint16_t align = 0;
     std::uint16_t bits = 0;
+    std::uint16_t cbSize = 0;
+    std::size_t smplOff = 0;
+    std::uint32_t smplSize = 0;
     std::size_t dataOff = 0;
     std::uint32_t dataSize = 0;
 
@@ -109,11 +128,18 @@ inline BankMedia PrepareBankMedia(const std::uint8_t* data, std::size_t size) {
         const std::uint8_t* payload = data + off + 8;
         if (!haveFmt && std::memcmp(chunk, "fmt ", 4) == 0 && chunkSize >= 16) {
             haveFmt = true;
+            fmtOff = off + 8;
+            fmtSize = chunkSize;
             tag = ReadLe16(payload + 0);
             channels = ReadLe16(payload + 2);
             rate = ReadLe32(payload + 4);
             align = ReadLe16(payload + 12);
             bits = ReadLe16(payload + 14);
+            cbSize = (chunkSize >= 18) ? ReadLe16(payload + 16) : 0u;
+        } else if (!haveSmpl && std::memcmp(chunk, "smpl", 4) == 0 && chunkSize >= 36) {
+            haveSmpl = true;
+            smplOff = off + 8;
+            smplSize = chunkSize;
         } else if (!haveData && std::memcmp(chunk, "data", 4) == 0) {
             haveData = true;
             dataOff = off + 8;
@@ -128,16 +154,77 @@ inline BankMedia PrepareBankMedia(const std::uint8_t* data, std::size_t size) {
     if (!haveFmt) {
         return RejectBank("no fmt chunk");
     }
-    if (tag == 0xFFFE) {
+
+    // Wwise Vorbis (0xFFFF) or Wwise ADPCM (0x0002) bank RIFF (.wem / .wav).
+    if (tag == 0xFFFFu || tag == 0x0002u) {
+        if (fmtSize < 24u) {
+            return RejectBank("Wwise Vorbis/ADPCM fmt chunk is smaller than 24 bytes");
+        }
+        if (channels == 0 || channels > 64) {
+            return RejectBank("invalid channel count in Wwise Vorbis/ADPCM RIFF");
+        }
+        if (rate == 0) {
+            return RejectBank("sample rate is zero in Wwise Vorbis/ADPCM RIFF");
+        }
+        if (!haveData || dataSize == 0 || static_cast<std::size_t>(dataSize) > size - dataOff) {
+            return RejectBank("Wwise Vorbis/ADPCM data chunk is missing or empty");
+        }
         BankMedia out;
         out.kind = BankKind::Unchanged;
+        out.codec = (tag == 0xFFFFu) ? BankCodec::BankVorbis : BankCodec::BankAdpcm;
         out.bytes.assign(data, data + size);
         out.sampleRate = static_cast<int>(rate);
         out.channelCount = static_cast<int>(channels);
+        out.hasSmpl = haveSmpl;
         return out;
     }
-    if (tag != 0x0001 || bits != 16) {
-        return RejectBank("not 16-bit PCM or a 0xFFFE bank RIFF");
+
+    bool wrapPcm = false;
+    if (tag == 0xFFFEu) {
+        if (fmtSize >= 40u && cbSize >= 22u) {
+            // Standard Windows WAVE_FORMAT_EXTENSIBLE: check KSDATAFORMAT_SUBTYPE_PCM GUID.
+            static const std::uint8_t kPcmGuid[16] = {
+                0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+                0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71
+            };
+            if (std::memcmp(data + fmtOff + 24u, kPcmGuid, 16) != 0) {
+                return RejectBank("WAVE_FORMAT_EXTENSIBLE is not PCM");
+            }
+            if (bits != 16u) {
+                return RejectBank("WAVE_FORMAT_EXTENSIBLE PCM is not 16-bit");
+            }
+            wrapPcm = true;
+        } else if (fmtSize == 24u && cbSize == 6u) {
+            // Native Wwise 24-byte bank PCM RIFF.
+            if (bits != 16u) {
+                return RejectBank("Wwise 0xFFFE bank PCM is not 16-bit");
+            }
+            if (channels == 0 || channels > 64) {
+                return RejectBank("invalid channel count in Wwise 0xFFFE bank PCM");
+            }
+            if (rate == 0) {
+                return RejectBank("sample rate is zero in Wwise 0xFFFE bank PCM");
+            }
+            if (!haveData || dataSize == 0 || static_cast<std::size_t>(dataSize) > size - dataOff) {
+                return RejectBank("Wwise 0xFFFE bank PCM data is missing or empty");
+            }
+            BankMedia out;
+            out.kind = BankKind::Unchanged;
+            out.codec = BankCodec::BankPcm;
+            out.bytes.assign(data, data + size);
+            out.sampleRate = static_cast<int>(rate);
+            out.channelCount = static_cast<int>(channels);
+            out.hasSmpl = haveSmpl;
+            return out;
+        } else {
+            return RejectBank("invalid 0xFFFE fmt chunk (need 24-byte Wwise PCM or 40-byte 16-bit WAVE_FORMAT_EXTENSIBLE)");
+        }
+    } else if (tag == 0x0001u && bits == 16u) {
+        wrapPcm = true;
+    }
+
+    if (!wrapPcm) {
+        return RejectBank("not 16-bit PCM or a supported Wwise bank RIFF (.wav/.wem)");
     }
     if (channels == 0) {
         return RejectBank("channel count is zero");
@@ -167,16 +254,23 @@ inline BankMedia PrepareBankMedia(const std::uint8_t* data, std::size_t size) {
     if ((dataSize % block) != 0) {
         return RejectBank("PCM data is not a whole number of frames");
     }
-    if (dataSize > 0xFFFFFFFFu - 64u) {
+
+    const std::uint32_t smplPad = (haveSmpl && (smplSize & 1u) != 0) ? 1u : 0u;
+    const std::uint64_t extraSmpl = haveSmpl
+        ? (8ull + static_cast<std::uint64_t>(smplSize) + static_cast<std::uint64_t>(smplPad))
+        : 0ull;
+    if (static_cast<std::uint64_t>(dataSize) + 64ull + extraSmpl > 0xFFFFFFFFull) {
         return RejectBank("PCM data does not fit a RIFF size");
     }
 
     const std::uint32_t avg = rate * block;
-    const std::uint32_t riffSize = 56u + dataSize;
+    const std::uint32_t riffSize = static_cast<std::uint32_t>(56ull + extraSmpl + static_cast<std::uint64_t>(dataSize));
     BankMedia out;
     out.kind = BankKind::Wrapped;
+    out.codec = BankCodec::PcmWrapped;
     out.sampleRate = static_cast<int>(rate);
     out.channelCount = static_cast<int>(channels);
+    out.hasSmpl = haveSmpl;
     out.bytes.reserve(static_cast<std::size_t>(riffSize) + 8u);
     AppendFourcc(out.bytes, "RIFF");
     WriteLe32(out.bytes, riffSize);
@@ -195,6 +289,14 @@ inline BankMedia PrepareBankMedia(const std::uint8_t* data, std::size_t size) {
     AppendFourcc(out.bytes, "JUNK");
     WriteLe32(out.bytes, 4u);
     WriteLe32(out.bytes, 0u);
+    if (haveSmpl) {
+        AppendFourcc(out.bytes, "smpl");
+        WriteLe32(out.bytes, smplSize);
+        out.bytes.insert(out.bytes.end(), data + smplOff, data + smplOff + smplSize);
+        if (smplPad != 0) {
+            out.bytes.push_back(0u);
+        }
+    }
     AppendFourcc(out.bytes, "data");
     WriteLe32(out.bytes, dataSize);
     out.bytes.insert(out.bytes.end(), data + dataOff, data + dataOff + dataSize);

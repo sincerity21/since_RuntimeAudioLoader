@@ -1,22 +1,27 @@
-// RuntimeAudioLoader v1.0.0 by sincerity2103 — Win64 pack map and alert-post detour.
+// RuntimeAudioLoader v1.1.0 by sincerity2103 — Win64 pack map, HUD init, and sound-post detours.
 //
-// A pack is a folder of loose .wav files under configs\<Pack>\ named {prefix}_{id}.wav.
-// Init starts a background thread that reads and wraps every configured pack. The alert
- // post publishes a pointer and size that thread already built for every id in the merged
- // pack stack. LoadBank does not replace a live media id, so this DLL does not call bank
- // open 0x020e4700. Quit passes that published pointer to the game heap free at 0x022d9e80.
- // The detour on that free returns without releasing a pointer this DLL allocated.
- //
- // Plane mappings are configs\*.ini ([All]/[*] plus per-plane). Pack lines append across
- // drop-ins; FileNameLess order (~ after z) matches ACE7 ~mods. Later pack wins a shared
- // media id. The detour is the alert post only. Static CRT (/MT), imports ONLY KERNEL32.dll,
- // ABI-neutral luaopen_RuntimeAudioLoader.
+// A pack is a folder of loose .wav/.wem files under configs\<Pack>\ named {prefix}_{id}.wav
+// or {prefix}_{id}.wem. Init starts a background thread that reads and prepares every
+// configured pack into contiguous 16-byte-aligned VirtualAlloc slabs tracked by an immutable
+// copy-on-write SlabTable. The HUD widget init hook (0x004b0980) publishes the local player
+// plane's merged pack stack at sortie start before alerts, MachineV voices, seeker tones, or
+// weapon cues fire. The sound post hook (0x003e5ef0) catches MachineV_ / HUD alert / local
+// player-plane cues, pending-id retries, and post-reload swaps with a zero-syscall steady-state
+// fast path. LoadBank does not replace a live media id, so this DLL does not call bank open
+// 0x020e4700. Wwise bank unload/quit passes published pointers to AK::MemoryMgr::Free at
+// 0x022d9e80; the lock-free slab-range detour skips pointers inside our slabs.
+//
+// Plane mappings are configs\*.ini ([All]/[*] plus per-plane). Pack lines append across
+// drop-ins (including mixed [PlaneStringID] and [PlaneID]); FileNameLess order (~ after z)
+// matches ACE7 ~mods. Later pack wins a shared media id. Static CRT (/MT), imports ONLY
+// KERNEL32.dll, ABI-neutral luaopen_RuntimeAudioLoader.
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
 
+#include <intrin.h>
 #include <share.h>
 #include <algorithm>
 #include <cstdarg>
@@ -40,10 +45,11 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.0.0";
+constexpr const char* kVersion = "1.1.0";
 constexpr const char* kAuthor  = "sincerity2103";
 constexpr std::uint64_t kMaxWavBytes = 64ull * 1024ull * 1024ull;
 constexpr std::uint64_t kLargePackBytes = 100ull * 1024ull * 1024ull;
+constexpr std::size_t   kDefaultSlabBytes = 4u * 1024u * 1024u;
 
 struct MediaSlot {
     bool saved = false;
@@ -78,28 +84,57 @@ struct State {
     std::uint8_t*    gameBase = nullptr;
     hook::TrampolinePool pool;
     hook::Detour     detAlertPost;
+    hook::Detour     detHudWidgetInit;
     int              hooksCount = 0;
 
     bool             packInstalled = false;
     bool             planeFinished = false;
     int              installedPlaneId = -1;
+    void*            installedPlaneActor = nullptr;
+    LONG             installedGeneration = 0;
     std::vector<std::string> installedPacks;
     std::unordered_set<std::uint32_t> pendingIds;
+    void*            syncedPlaneActor = nullptr;
+    int              syncedPlaneId = -1;
+    LONG             syncedGeneration = 0;
     bool             loggedIndexMiss = false;
     std::unordered_map<std::uint32_t, MediaSlot> slots;
+    std::unordered_map<int, std::string> planeStringCache;
 };
 
 State g_State;
 
-struct PublishedSet {
-    std::size_t capacity = 0;
+// Lock-free fast-path mirror for Hook_AlertPost steady-state gameplay.
+void* volatile g_FastActor = nullptr;
+void* volatile g_FastActorClass = nullptr;
+volatile LONG  g_FastPlaneId = -1;
+volatile LONG  g_FastSyncedGen = 0;
+volatile LONG  g_FastFinished = 0;
+volatile LONG  g_ConfigGen = 1;
+
+// Cached APlayerPlane::StaticClass() chain metadata (singleton for process lifetime).
+void*         g_CachedPlaneClass = nullptr;
+void*         g_CachedParentChain = nullptr;
+int           g_CachedParentNum = -1;
+volatile LONG g_PlaneClassReady = 0;
+
+// Immutable copy-on-write slab table read lock-free by Hook_GameFree.
+struct SlabTable {
     std::size_t count = 0;
-    void** slots = nullptr;
+    ral::SlabRange* ranges = nullptr;
 };
 
-PublishedSet* g_Published = nullptr;
-CRITICAL_SECTION g_PubCs;
-bool g_PubCsReady = false;
+struct ActiveSlab {
+    std::uint8_t* base = nullptr;
+    std::size_t size = 0;
+    std::size_t used = 0;
+};
+
+SlabTable* volatile g_SlabTable = nullptr;
+ActiveSlab          g_CurrentSlab;
+std::vector<SlabTable*> g_RetiredSlabTables;
+CRITICAL_SECTION    g_SlabCs;
+bool                g_SlabCsReady = false;
 
 struct GameFreeDetour {
     std::uint8_t* target = nullptr;
@@ -113,90 +148,92 @@ GameFreeDetour g_Free;
 
 void LogInfo(const char* fmt, ...);
 
-PublishedSet* LoadPublishedSet() {
-    return static_cast<PublishedSet*>(
-        ::InterlockedCompareExchangePointer(
-            reinterpret_cast<PVOID*>(&g_Published), nullptr, nullptr));
+LONG LoadConfigGenAcquire() {
+    const LONG v = g_ConfigGen;
+    _ReadBarrier();
+    return v;
 }
 
-PublishedSet* MakePublishedSet(std::size_t expectedBlocks) {
-    std::size_t capacity = 0;
-    void** slots = ral::AllocatePublishedSet(expectedBlocks, &capacity);
-    if (!slots || capacity == 0) {
-        return nullptr;
+void PublishFastSync(void* actor, void* actorClass, int planeId, LONG gen, bool finished) {
+    ::InterlockedExchange(&g_FastFinished, 0);
+    g_FastActor = actor;
+    g_FastActorClass = actorClass;
+    g_FastPlaneId = static_cast<LONG>(planeId);
+    g_FastSyncedGen = gen;
+    _WriteBarrier();
+    if (finished) {
+        ::InterlockedExchange(&g_FastFinished, 1);
     }
-    auto* set = new (std::nothrow) PublishedSet();
-    if (!set) {
-        ral::FreePublishedSet(slots);
-        return nullptr;
-    }
-    set->capacity = capacity;
-    set->count = 0;
-    set->slots = slots;
-    return set;
 }
 
-bool TrackPublished(void* block) {
-    if (block == nullptr) {
+void ClearFastSync() {
+    ::InterlockedExchange(&g_FastFinished, 0);
+    g_FastActor = nullptr;
+    g_FastActorClass = nullptr;
+    g_FastPlaneId = -1;
+    g_FastSyncedGen = 0;
+}
+
+SlabTable* LoadSlabTableAcquire() {
+    SlabTable* table = g_SlabTable;
+    _ReadBarrier();
+    return table;
+}
+
+bool RegisterSlabLocked(void* base, std::size_t size) {
+    SlabTable* prev = g_SlabTable;
+    const std::size_t oldCount = prev ? prev->count : 0;
+    const std::size_t newCount = oldCount + 1;
+    auto* nextRanges = new (std::nothrow) ral::SlabRange[newCount];
+    if (!nextRanges) {
         return false;
     }
-    if (!g_PubCsReady) {
+    auto* nextTable = new (std::nothrow) SlabTable();
+    if (!nextTable) {
+        delete[] nextRanges;
         return false;
     }
-    ::EnterCriticalSection(&g_PubCs);
-    PublishedSet* cur = LoadPublishedSet();
-    if (!cur) {
-        cur = MakePublishedSet(64);
-        if (!cur) {
-            ::LeaveCriticalSection(&g_PubCs);
-            return false;
-        }
-        ::InterlockedExchangePointer(reinterpret_cast<PVOID*>(&g_Published), cur);
+    for (std::size_t i = 0; i < oldCount; ++i) {
+        nextRanges[i] = prev->ranges[i];
     }
-    if (ral::IsPublishedBlock(block, cur->slots, cur->capacity)) {
-        ::LeaveCriticalSection(&g_PubCs);
-        return true;
+    nextRanges[oldCount].base = reinterpret_cast<std::uintptr_t>(base);
+    nextRanges[oldCount].size = size;
+    nextTable->count = newCount;
+    nextTable->ranges = nextRanges;
+
+    // Publish with full fence; retire old metadata table without mutating it in place.
+    ::InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_SlabTable), nextTable);
+    if (prev) {
+        g_RetiredSlabTables.push_back(prev);
     }
-    if (cur->count * 2 >= cur->capacity) {
-        PublishedSet* grown = MakePublishedSet(cur->capacity);
-        if (!grown) {
-            ::LeaveCriticalSection(&g_PubCs);
-            LogInfo("WARN: published-block set could not grow. A later quit can free a buffer this DLL allocated.");
-            return false;
-        }
-        for (std::size_t i = 0; i < cur->capacity; ++i) {
-            if (cur->slots[i]) {
-                ral::PublishedSetInsert(grown->slots, grown->capacity, cur->slots[i]);
-                ++grown->count;
-            }
-        }
-        // Leak the old table until process exit; publish the new one with a release store.
-        ::InterlockedExchangePointer(reinterpret_cast<PVOID*>(&g_Published), grown);
-        cur = grown;
-    }
-    if (!ral::PublishedSetInsert(cur->slots, cur->capacity, block)) {
-        ::LeaveCriticalSection(&g_PubCs);
-        LogInfo("WARN: published-block set insert failed.");
-        return false;
-    }
-    ++cur->count;
-    ::LeaveCriticalSection(&g_PubCs);
     return true;
 }
 
-void UntrackPublished(void* block) {
-    if (block == nullptr || !g_PubCsReady) {
+void FreeAllSlabsAfterUnhook() {
+    if (!g_SlabCsReady) {
         return;
     }
-    ::EnterCriticalSection(&g_PubCs);
-    PublishedSet* cur = LoadPublishedSet();
-    if (cur && ral::IsPublishedBlock(block, cur->slots, cur->capacity)) {
-        ral::PublishedSetRemove(cur->slots, cur->capacity, block);
-        if (cur->count > 0) {
-            --cur->count;
+    ::EnterCriticalSection(&g_SlabCs);
+    SlabTable* cur = static_cast<SlabTable*>(
+        ::InterlockedExchangePointer(reinterpret_cast<PVOID volatile*>(&g_SlabTable), nullptr));
+    if (cur) {
+        for (std::size_t i = 0; i < cur->count; ++i) {
+            if (cur->ranges[i].base != 0) {
+                ::VirtualFree(reinterpret_cast<void*>(cur->ranges[i].base), 0, MEM_RELEASE);
+            }
+        }
+        delete[] cur->ranges;
+        delete cur;
+    }
+    for (SlabTable* old : g_RetiredSlabTables) {
+        if (old) {
+            delete[] old->ranges;
+            delete old;
         }
     }
-    ::LeaveCriticalSection(&g_PubCs);
+    g_RetiredSlabTables.clear();
+    g_CurrentSlab = ActiveSlab();
+    ::LeaveCriticalSection(&g_SlabCs);
 }
 
 enum class PackPhase {
@@ -216,13 +253,17 @@ struct CachedCue {
     int sampleRate = 0;
     int channelCount = 0;
     ral::BankKind kind = ral::BankKind::Rejected;
+    ral::BankCodec codec = ral::BankCodec::Unknown;
+    bool hasSmpl = false;
 };
 
 struct CachedPack {
     std::string name;
     PackPhase phase = PackPhase::Queued;
+    bool dirExists = false;
     bool loggedWait = false;
     bool loggedLarge = false;
+    std::vector<ral::PackFileStamp> stamps;
     std::vector<CachedCue> cues;
 };
 
@@ -385,7 +426,7 @@ void LoadConfigFromDiskLocked() {
     if (ReadWholeFile(g_State.iniPath, mainText)) {
         LogInfo("Loaded RuntimeAudioLoader.ini.");
     } else {
-        LogInfo("RuntimeAudioLoader.ini not found; VerboseLogging stays at the default.");
+        LogInfo("RuntimeAudioLoader.ini not found; VerboseLog stays at the default.");
     }
 
     const std::wstring configsDir = g_State.modDir + L"\\configs";
@@ -412,7 +453,7 @@ void LoadConfigFromDiskLocked() {
 void LogMapLocked(const char* prefix, bool listRows) {
     const unsigned assignments = static_cast<unsigned>(ral::AssignmentCount(g_State.cfg));
     const unsigned warnings = static_cast<unsigned>(g_State.cfg.warnings.size());
-    LogInfo("%s: %u pack assignment(s), %u warning(s), VerboseLogging=%d, hooks=%d.",
+    LogInfo("%s: %u pack assignment(s), %u warning(s), VerboseLog=%d, hooks=%d.",
         prefix,
         assignments,
         warnings,
@@ -440,10 +481,14 @@ struct FString {
 static_assert(sizeof(FString) == 0x10, "FString");
 static_assert(sizeof(rwrgame::kAlertPostPrologue) >= hook::kAbsJumpSize, "stolen prologue");
 static_assert(sizeof(rwrgame::kAlertPostPrologue) <= hook::kMaxStolenBytes, "stolen prologue");
+static_assert(sizeof(rwrgame::kHudWidgetInitPrologue) >= hook::kAbsJumpSize, "hud init prologue");
+static_assert(sizeof(rwrgame::kHudWidgetInitPrologue) <= hook::kMaxStolenBytes, "hud init prologue");
 static_assert(sizeof(rwrgame::kGameFreePrologue) == hook::kAbsJumpSize, "game free prologue");
 static_assert(sizeof(rwrgame::kGameFreeNullBytes) == 11, "game free epilogue");
 
 using AlertPostFn = int(__fastcall*)(void* context, void* component, unsigned char flag, void* sharedName, unsigned char bus);
+using HudWidgetInitFn = void(__fastcall*)(void* widget);
+using IsLocalPlayerFn = unsigned char(__fastcall*)(void* plane);
 using StaticClassFn = void*(__fastcall*)();
 using PlaneStringFn = FString*(__fastcall*)(FString* out, int planeId);
 using ReleaseFn = void(__fastcall*)(void* ptr);
@@ -525,12 +570,15 @@ std::string NarrowPlaneToken(const wchar_t* data, int arrayNum) {
     return ral::ToLowerAscii(out);
 }
 
-bool IsChildOfPlayerPlane(void* object) {
-    std::uint8_t* base = g_State.gameBase;
-    if (!base || !object) {
-        return false;
+bool EnsurePlaneClassCached(void*& outParentChain, int& outParentNum) {
+    if (g_PlaneClassReady != 0) {
+        _ReadBarrier();
+        outParentChain = g_CachedParentChain;
+        outParentNum = g_CachedParentNum;
+        return outParentChain != nullptr && outParentNum >= 0 && outParentNum <= 64;
     }
-    if (!hook::IsCommittedReadable(object, rwrgame::kObjectClass + sizeof(void*))) {
+    std::uint8_t* base = g_State.gameBase;
+    if (!base) {
         return false;
     }
     auto* staticClass = reinterpret_cast<StaticClassFn>(base + rwrgame::kPlayerPlaneStaticClass);
@@ -538,15 +586,39 @@ bool IsChildOfPlayerPlane(void* object) {
     if (!planeClass || !hook::IsCommittedReadable(planeClass, rwrgame::kStructChainNum + sizeof(std::int32_t))) {
         return false;
     }
+    auto* parentChain = static_cast<unsigned char*>(planeClass) + rwrgame::kStructBaseChain;
+    const int parentNum = *reinterpret_cast<int*>(parentChain + 8);
+    if (parentNum < 0 || parentNum > 64) {
+        return false;
+    }
+    g_CachedPlaneClass = planeClass;
+    g_CachedParentChain = parentChain;
+    g_CachedParentNum = parentNum;
+    _WriteBarrier();
+    ::InterlockedExchange(&g_PlaneClassReady, 1);
+    outParentChain = parentChain;
+    outParentNum = parentNum;
+    return true;
+}
+
+bool IsChildOfPlayerPlane(void* object, void** outObjClass = nullptr) {
+    if (!object || !g_State.gameBase) {
+        return false;
+    }
+    void* parentChain = nullptr;
+    int parentNum = -1;
+    if (!EnsurePlaneClassCached(parentChain, parentNum)) {
+        return false;
+    }
+    if (!hook::IsCommittedReadable(object, rwrgame::kObjectClass + sizeof(void*))) {
+        return false;
+    }
     void* objClass = *reinterpret_cast<void**>(static_cast<unsigned char*>(object) + rwrgame::kObjectClass);
     if (!objClass || !hook::IsCommittedReadable(objClass, rwrgame::kStructChainNum + sizeof(std::int32_t))) {
         return false;
     }
-
-    auto* parentChain = static_cast<unsigned char*>(planeClass) + rwrgame::kStructBaseChain;
-    const int parentNum = *reinterpret_cast<int*>(parentChain + 8);
     const int objNum = *reinterpret_cast<int*>(static_cast<unsigned char*>(objClass) + rwrgame::kStructChainNum);
-    if (parentNum < 0 || parentNum > 64 || parentNum > objNum) {
+    if (parentNum > objNum) {
         return false;
     }
     void** chain = *reinterpret_cast<void***>(static_cast<unsigned char*>(objClass) + rwrgame::kStructBaseChain);
@@ -554,7 +626,13 @@ bool IsChildOfPlayerPlane(void* object) {
     if (!chain || !hook::IsCommittedReadable(chain, bytes)) {
         return false;
     }
-    return chain[parentNum] == static_cast<void*>(parentChain);
+    if (chain[parentNum] != parentChain) {
+        return false;
+    }
+    if (outObjClass) {
+        *outObjClass = objClass;
+    }
+    return true;
 }
 
 bool ReadPlaneId(void* object, int* outId) {
@@ -618,6 +696,29 @@ void* ReadCodePointer(std::uint32_t rva) {
         return nullptr;
     }
     return fn;
+}
+
+bool IsLocalPlayerPlane(void* plane) {
+    if (!plane || !hook::IsCommittedReadable(plane, sizeof(void*))) {
+        return false;
+    }
+    void** vtbl = *reinterpret_cast<void***>(plane);
+    if (!vtbl || !hook::IsCommittedReadable(vtbl, static_cast<std::size_t>(rwrgame::kIsLocalPlayerVtblOff) + sizeof(void*))) {
+        return false;
+    }
+    void* fn = vtbl[rwrgame::kIsLocalPlayerVtblOff / sizeof(void*)];
+    if (!IsExecutableAddress(fn)) {
+        return false;
+    }
+    return reinterpret_cast<IsLocalPlayerFn>(fn)(plane) != 0;
+}
+
+bool IsPublishedPointer(void* ptr) {
+    if (!ptr) {
+        return false;
+    }
+    SlabTable* table = LoadSlabTableAcquire();
+    return table && ral::IsInSlabs(ptr, table->ranges, table->count);
 }
 
 void* ReadMediaIndex() {
@@ -739,6 +840,7 @@ bool ApplySlotEdits(const std::vector<SlotEdit>& edits, std::unordered_set<std::
             }
             continue;
         }
+        slot.loggedMiss = false;
         auto* raw = static_cast<std::uint8_t*>(entry);
         ral::LiveSlot live;
         live.ptr = *reinterpret_cast<void**>(raw);
@@ -763,9 +865,23 @@ bool ApplySlotEdits(const std::vector<SlotEdit>& edits, std::unordered_set<std::
         saved.originalSize = slot.originalSize;
         saved.originalHigh = slot.originalHigh;
 
+        const bool liveIsOurs = IsPublishedPointer(live.ptr);
+        if (edit.publish) {
+            ral::RefreshSavedOnBankReload(saved, liveIsOurs);
+            if (saved.saved && live.ptr == edit.bytes && live.size == edit.size) {
+                slot.saved = saved.saved;
+                slot.originalPtr = saved.originalPtr;
+                slot.originalSize = saved.originalSize;
+                slot.originalHigh = saved.originalHigh;
+                stillPending.erase(edit.mediaId);
+                slot.loggedPending = false;
+                continue;
+            }
+        }
+
         const ral::SlotDecision decision = edit.publish
             ? ral::PlanPublish(saved, live, edit.bytes, edit.size, edit.capacity)
-            : ral::PlanRestore(saved);
+            : ral::PlanRestoreLive(saved, liveIsOurs);
         if (decision.action == ral::SlotAction::RefuseShort) {
             LogInfo("Media 0x%08X was not written. The prepared size is larger than the allocated bytes.",
                 edit.mediaId);
@@ -776,17 +892,26 @@ bool ApplySlotEdits(const std::vector<SlotEdit>& edits, std::unordered_set<std::
         }
         ral::ApplyDecision(live, decision);
         if (decision.action == ral::SlotAction::Leave) {
+            slot.saved = saved.saved;
+            slot.originalPtr = saved.originalPtr;
+            slot.originalSize = saved.originalSize;
+            slot.originalHigh = saved.originalHigh;
             continue;
         }
         *reinterpret_cast<void**>(raw) = live.ptr;
         *reinterpret_cast<std::uint32_t*>(raw + rwrgame::kMediaEntrySize) = live.size;
         if (decision.action == ral::SlotAction::Restore) {
             *reinterpret_cast<std::uint32_t*>(raw + rwrgame::kMediaEntryHigh) = live.high;
+            slot.saved = false;
+            slot.originalPtr = nullptr;
+            slot.originalSize = 0;
+            slot.originalHigh = 0;
+        } else {
+            slot.saved = saved.saved;
+            slot.originalPtr = saved.originalPtr;
+            slot.originalSize = saved.originalSize;
+            slot.originalHigh = saved.originalHigh;
         }
-        slot.saved = saved.saved;
-        slot.originalPtr = saved.originalPtr;
-        slot.originalSize = saved.originalSize;
-        slot.originalHigh = saved.originalHigh;
         if (edit.publish) {
             stillPending.erase(edit.mediaId);
             slot.loggedPending = false;
@@ -803,48 +928,43 @@ struct AllocatedBlock {
 
 AllocatedBlock AllocateWrapped(const std::vector<std::uint8_t>& bytes) {
     AllocatedBlock out;
-    if (bytes.empty() || bytes.size() > 0xFFFFFFFFu) {
+    if (bytes.empty() || bytes.size() > 0xFFFFFFFFu || !g_SlabCsReady) {
         return out;
     }
-    void* block = ::VirtualAlloc(nullptr, bytes.size(), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!block) {
+    const std::size_t need = ral::AlignUp16(bytes.size());
+    if (need < bytes.size()) {
         return out;
     }
-    std::memcpy(block, bytes.data(), bytes.size());
-    MEMORY_BASIC_INFORMATION info{};
-    if (::VirtualQuery(block, &info, sizeof(info)) == 0 || info.RegionSize < bytes.size()) {
-        ::VirtualFree(block, 0, MEM_RELEASE);
-        return out;
-    }
-    out.data = block;
-    out.size = static_cast<std::uint32_t>(bytes.size());
-    out.capacity = (info.RegionSize > 0xFFFFFFFFu)
-        ? 0xFFFFFFFFu
-        : static_cast<std::uint32_t>(info.RegionSize);
-    if (out.capacity < out.size) {
-        ::VirtualFree(block, 0, MEM_RELEASE);
-        out = AllocatedBlock();
-        return out;
-    }
-    TrackPublished(out.data);
-    return out;
-}
 
-void ReleasePrivateBlock(void* block) {
-    if (block == nullptr) {
-        return;
-    }
-    UntrackPublished(block);
-    ::VirtualFree(block, 0, MEM_RELEASE);
-}
-
-void DiscardCueBlocks(std::vector<CachedCue>& cues) {
-    for (CachedCue& cue : cues) {
-        if (cue.block) {
-            ReleasePrivateBlock(cue.block);
-            cue.block = nullptr;
+    ::EnterCriticalSection(&g_SlabCs);
+    if (!g_CurrentSlab.base || (g_CurrentSlab.size - g_CurrentSlab.used) < need) {
+        const std::size_t slabBytes = (need > kDefaultSlabBytes)
+            ? ((need + 4095u) & ~static_cast<std::size_t>(4095u))
+            : kDefaultSlabBytes;
+        void* mem = ::VirtualAlloc(nullptr, slabBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!mem) {
+            ::LeaveCriticalSection(&g_SlabCs);
+            return out;
         }
+        if (!RegisterSlabLocked(mem, slabBytes)) {
+            ::VirtualFree(mem, 0, MEM_RELEASE);
+            ::LeaveCriticalSection(&g_SlabCs);
+            return out;
+        }
+        g_CurrentSlab.base = static_cast<std::uint8_t*>(mem);
+        g_CurrentSlab.size = slabBytes;
+        g_CurrentSlab.used = 0;
     }
+
+    std::uint8_t* ptr = g_CurrentSlab.base + g_CurrentSlab.used;
+    g_CurrentSlab.used += need;
+    ::LeaveCriticalSection(&g_SlabCs);
+
+    std::memcpy(ptr, bytes.data(), bytes.size());
+    out.data = ptr;
+    out.size = static_cast<std::uint32_t>(bytes.size());
+    out.capacity = static_cast<std::uint32_t>(bytes.size());
+    return out;
 }
 
 bool ReadCueFile(const std::wstring& path, std::vector<std::uint8_t>& out, std::string& error) {
@@ -887,14 +1007,35 @@ bool ReadCueFile(const std::wstring& path, std::vector<std::uint8_t>& out, std::
     return true;
 }
 
-void CollectPackFiles(
+// Single-pass directory scan collecting audio filenames, wide paths, and metadata stamps.
+void ScanPackDirectory(
     const std::wstring& dir,
-    std::vector<ral::CueFile>& cues,
-    std::unordered_map<std::uint32_t, std::wstring>& pathsById)
+    std::vector<ral::CueFile>* outCues,
+    std::unordered_map<std::uint32_t, std::wstring>* outPathsById,
+    std::vector<ral::PackFileStamp>* outStamps,
+    bool* outDirExists,
+    bool logNotes)
 {
-    cues.clear();
-    pathsById.clear();
+    if (outCues) {
+        outCues->clear();
+    }
+    if (outPathsById) {
+        outPathsById->clear();
+    }
+    if (outStamps) {
+        outStamps->clear();
+    }
+    const DWORD attr = ::GetFileAttributesW(dir.c_str());
+    const bool dirOk = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    if (outDirExists) {
+        *outDirExists = dirOk;
+    }
+    if (!dirOk) {
+        return;
+    }
+
     std::vector<std::string> names;
+    std::unordered_map<std::string, std::wstring> widePathsByBase;
     WIN32_FIND_DATAW fd = {};
     const HANDLE h = ::FindFirstFileW((dir + L"\\*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) {
@@ -908,38 +1049,54 @@ void CollectPackFiles(
         if (name.empty()) {
             continue;
         }
-        names.push_back(name);
+        const std::string base = ral::CueFileBase(name);
+        if (outPathsById) {
+            widePathsByBase[base] = dir + L"\\" + fd.cFileName;
+        }
+        if (outCues) {
+            names.push_back(name);
+        }
+        if (outStamps) {
+            std::uint32_t parsedId = 0;
+            if (ral::ParseMediaFileName(base, parsedId)) {
+                ral::PackFileStamp stamp;
+                stamp.fileName = base;
+                stamp.fileSize = (static_cast<std::uint64_t>(fd.nFileSizeHigh) << 32)
+                    | static_cast<std::uint64_t>(fd.nFileSizeLow);
+                stamp.writeTimeLow = fd.ftLastWriteTime.dwLowDateTime;
+                stamp.writeTimeHigh = fd.ftLastWriteTime.dwHighDateTime;
+                outStamps->push_back(stamp);
+            }
+        }
     } while (::FindNextFileW(h, &fd));
     ::FindClose(h);
 
-    std::vector<std::string> skipped;
-    std::vector<std::string> dups;
-    cues = ral::DiscoverPackFiles(names, &skipped, &dups);
-    for (const std::string& bad : skipped) {
-        LogInfo("  skipped non-id filename '%s'.", bad.c_str());
+    if (outStamps) {
+        std::sort(outStamps->begin(), outStamps->end(), ral::PackStampLess);
     }
-    for (const std::string& note : dups) {
-        LogInfo("  %s", note.c_str());
-    }
-
-    // Re-walk to bind wide paths to accepted basenames.
-    const HANDLE h2 = ::FindFirstFileW((dir + L"\\*").c_str(), &fd);
-    if (h2 == INVALID_HANDLE_VALUE) {
+    if (!outCues) {
         return;
     }
-    do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            continue;
+
+    std::vector<std::string> skipped;
+    std::vector<std::string> dups;
+    *outCues = ral::DiscoverPackFiles(names, &skipped, &dups);
+    if (logNotes) {
+        for (const std::string& bad : skipped) {
+            LogInfo("  skipped non-id filename '%s'.", bad.c_str());
         }
-        const std::string name = ral::CueFileBase(WideToUtf8(fd.cFileName));
-        for (const ral::CueFile& cue : cues) {
-            if (cue.fileName == name) {
-                pathsById[cue.mediaId] = dir + L"\\" + fd.cFileName;
-                break;
+        for (const std::string& note : dups) {
+            LogInfo("  %s", note.c_str());
+        }
+    }
+    if (outPathsById) {
+        for (const ral::CueFile& cue : *outCues) {
+            const auto it = widePathsByBase.find(cue.fileName);
+            if (it != widePathsByBase.end()) {
+                (*outPathsById)[cue.mediaId] = it->second;
             }
         }
-    } while (::FindNextFileW(h2, &fd));
-    ::FindClose(h2);
+    }
 }
 
 void QueueRestore(std::vector<SlotEdit>& edits, std::uint32_t mediaId) {
@@ -951,6 +1108,16 @@ void QueueRestore(std::vector<SlotEdit>& edits, std::uint32_t mediaId) {
     edit.mediaId = mediaId;
     edit.publish = false;
     edits.push_back(edit);
+}
+
+const char* CodecLabel(const CachedCue& row) {
+    switch (row.codec) {
+    case ral::BankCodec::BankPcm:    return "Wwise bank PCM (tag 0xFFFE)";
+    case ral::BankCodec::BankVorbis: return "Wwise Vorbis (tag 0xFFFF)";
+    case ral::BankCodec::BankAdpcm:  return "Wwise ADPCM (tag 0x0002)";
+    case ral::BankCodec::PcmWrapped: return row.hasSmpl ? "wrapped bank PCM (smpl loop preserved)" : "wrapped bank PCM";
+    default:                         return "prepared";
+    }
 }
 
 void LogPreparedCue(const CachedCue& row) {
@@ -965,9 +1132,7 @@ void LogPreparedCue(const CachedCue& row) {
             row.fileName.c_str(), why, row.mediaId);
         return;
     }
-    const char* how = (row.kind == ral::BankKind::Unchanged)
-        ? "prepared unchanged (tag 0xFFFE)"
-        : "wrapped bank PCM";
+    const char* how = CodecLabel(row);
     if (row.kind == ral::BankKind::Wrapped && (row.sampleRate != 44100 || row.channelCount != 2)) {
         LogInfo("  %s -> media 0x%08X, %u bytes, %s, %d Hz, %d ch. Samples were not resampled.",
             row.fileName.c_str(), row.mediaId, row.size, how, row.sampleRate, row.channelCount);
@@ -1000,22 +1165,27 @@ bool PopPreloadJob(PreloadJob& job) {
     return false;
 }
 
-std::vector<CachedCue> BuildPack(const PreloadJob& job, std::string& folderNote, std::uint64_t& totalBytes) {
+std::vector<CachedCue> BuildPack(
+    const PreloadJob& job,
+    std::string& folderNote,
+    std::uint64_t& totalBytes,
+    bool& outDirExists,
+    std::vector<ral::PackFileStamp>& outStamps)
+{
     folderNote.clear();
     totalBytes = 0;
-    const DWORD attr = ::GetFileAttributesW(job.dir.c_str());
-    const bool dirOk = attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    if (!dirOk) {
-        folderNote = "missing";
-    }
+    outDirExists = false;
+    outStamps.clear();
+
     std::vector<ral::CueFile> discovered;
     std::unordered_map<std::uint32_t, std::wstring> paths;
-    if (dirOk) {
-        CollectPackFiles(job.dir, discovered, paths);
-        if (discovered.empty()) {
-            folderNote = "empty";
-        }
+    ScanPackDirectory(job.dir, &discovered, &paths, &outStamps, &outDirExists, true);
+    if (!outDirExists) {
+        folderNote = "missing";
+    } else if (discovered.empty()) {
+        folderNote = "empty";
     }
+    const bool dirOk = outDirExists;
     const std::vector<ral::PreparedCue> prepared = ral::PreloadPackCues(discovered, [&](const ral::CueFile& cue) {
         ral::LoadedFile file;
         const auto it = paths.find(cue.mediaId);
@@ -1042,16 +1212,16 @@ std::vector<CachedCue> BuildPack(const PreloadJob& job, std::string& folderNote,
         dst.sampleRate = prepared[i].sampleRate;
         dst.channelCount = prepared[i].channelCount;
         dst.kind = prepared[i].kind;
+        dst.codec = prepared[i].codec;
+        dst.hasSmpl = prepared[i].hasSmpl;
         if (!prepared[i].accepted) {
             continue;
         }
         const AllocatedBlock block = AllocateWrapped(prepared[i].bytes);
         if (!block.data || block.capacity < block.size || block.size != prepared[i].bytes.size()) {
-            if (block.data) {
-                ReleasePrivateBlock(block.data);
-            }
             dst.accepted = false;
             dst.kind = ral::BankKind::Rejected;
+            dst.codec = ral::BankCodec::Unknown;
             dst.reason = "out of memory";
             continue;
         }
@@ -1069,10 +1239,11 @@ void CommitPreloadedPack(
     const PreloadJob& job,
     std::vector<CachedCue>& cues,
     const std::string& folderNote,
-    std::uint64_t totalBytes)
+    std::uint64_t totalBytes,
+    bool dirExists,
+    std::vector<ral::PackFileStamp>& stamps)
 {
     if (PreloadStopRequested()) {
-        DiscardCueBlocks(cues);
         return;
     }
     std::vector<CachedCue> toLog;
@@ -1080,7 +1251,6 @@ void CommitPreloadedPack(
     {
         CacheLock cache;
         if (PreloadStopRequested()) {
-            DiscardCueBlocks(cues);
             return;
         }
         CachedPack* pack = nullptr;
@@ -1091,11 +1261,12 @@ void CommitPreloadedPack(
             }
         }
         if (!pack || pack->phase != PackPhase::Loading) {
-            DiscardCueBlocks(cues);
             return;
         }
-        DiscardCueBlocks(pack->cues);
+        // Old slab buffers remain mapped in SlabTable until shutdown/exit so active voices never UAF.
         pack->cues.swap(cues);
+        pack->stamps.swap(stamps);
+        pack->dirExists = dirExists;
         pack->phase = PackPhase::Ready;
         pack->loggedWait = false;
         if (totalBytes > kLargePackBytes && !pack->loggedLarge) {
@@ -1105,12 +1276,15 @@ void CommitPreloadedPack(
         toLog = pack->cues;
     }
 
+    // Wake steady-state sync so newly preloaded/reloaded buffers publish on the next trigger.
+    ::InterlockedIncrement(&g_ConfigGen);
+
     if (folderNote == "missing") {
         LogInfo("configs\\%s is not a folder. Every cue stays on the original bytes.", job.name.c_str());
     } else if (folderNote == "empty") {
-        LogInfo("configs\\%s has no {prefix}_{id}.wav files. Every cue stays on the original bytes.", job.name.c_str());
+        LogInfo("configs\\%s has no {prefix}_{id}.wav/.wem files. Every cue stays on the original bytes.", job.name.c_str());
     }
-    LogInfo("Preloaded pack '%s'. The alert path does not read these files again.", job.name.c_str());
+    LogInfo("Preloaded pack '%s'. The audio path does not read these files again.", job.name.c_str());
     if (logLarge) {
         LogInfo("WARN: pack '%s' prepared %llu bytes (>100 MB).",
             job.name.c_str(), static_cast<unsigned long long>(totalBytes));
@@ -1145,12 +1319,13 @@ DWORD WINAPI PreloadThreadProc(LPVOID) {
         }
         std::string folderNote;
         std::uint64_t totalBytes = 0;
-        std::vector<CachedCue> cues = BuildPack(job, folderNote, totalBytes);
+        bool dirExists = false;
+        std::vector<ral::PackFileStamp> stamps;
+        std::vector<CachedCue> cues = BuildPack(job, folderNote, totalBytes, dirExists, stamps);
         if (PreloadStopRequested()) {
-            DiscardCueBlocks(cues);
             break;
         }
-        CommitPreloadedPack(job, cues, folderNote, totalBytes);
+        CommitPreloadedPack(job, cues, folderNote, totalBytes, dirExists, stamps);
     }
     return 0;
 }
@@ -1168,7 +1343,7 @@ void EnsurePreloadThreadLocked() {
     }
 }
 
-void QueueConfiguredPacksLocked() {
+void QueueConfiguredPacksLocked(bool checkDirty) {
     std::vector<std::string> names;
     for (const std::string& pack : g_State.cfg.all.packs) {
         names.push_back(pack);
@@ -1186,32 +1361,85 @@ void QueueConfiguredPacksLocked() {
     std::sort(names.begin(), names.end());
     names.erase(std::unique(names.begin(), names.end()), names.end());
 
-    unsigned queued = 0;
+    // Option C reload: stat existing ready folders outside g_CacheCs to detect edited/added/removed files.
+    struct DirtyProbe {
+        std::string name;
+        bool dirExists = false;
+        std::vector<ral::PackFileStamp> stamps;
+    };
+    std::vector<DirtyProbe> probes;
+    if (checkDirty) {
+        std::vector<std::string> readyNames;
+        {
+            CacheLock cache;
+            for (const std::string& name : names) {
+                for (const CachedPack& row : g_Cache) {
+                    if (row.name == name && row.phase == PackPhase::Ready) {
+                        readyNames.push_back(name);
+                        break;
+                    }
+                }
+            }
+        }
+        probes.reserve(readyNames.size());
+        for (const std::string& name : readyNames) {
+            DirtyProbe probe;
+            probe.name = name;
+            const std::wstring dir = g_State.modDir + L"\\configs\\" + WidenAscii(name);
+            ScanPackDirectory(dir, nullptr, nullptr, &probe.stamps, &probe.dirExists, false);
+            probes.push_back(probe);
+        }
+    }
+
+    unsigned queuedNew = 0;
+    std::vector<std::string> reloadedNames;
     {
         CacheLock cache;
         for (const std::string& name : names) {
-            bool seen = false;
-            for (const CachedPack& row : g_Cache) {
+            CachedPack* existing = nullptr;
+            for (CachedPack& row : g_Cache) {
                 if (row.name == name) {
-                    seen = true;
+                    existing = &row;
                     break;
                 }
             }
-            if (seen) {
+            if (!existing) {
+                CachedPack row;
+                row.name = name;
+                row.phase = PackPhase::Queued;
+                g_Cache.push_back(row);
+                ++queuedNew;
                 continue;
             }
-            CachedPack row;
-            row.name = name;
-            row.phase = PackPhase::Queued;
-            g_Cache.push_back(row);
-            ++queued;
+            if (!checkDirty || existing->phase != PackPhase::Ready) {
+                continue;
+            }
+            for (const DirtyProbe& probe : probes) {
+                if (probe.name != name) {
+                    continue;
+                }
+                if (probe.dirExists != existing->dirExists
+                    || !ral::PackStampsEqual(probe.stamps, existing->stamps))
+                {
+                    existing->phase = PackPhase::Queued;
+                    existing->loggedWait = false;
+                    reloadedNames.push_back(name);
+                }
+                break;
+            }
         }
     }
     EnsurePreloadThreadLocked();
-    if (queued > 0 && g_PreloadWake) {
+    for (const std::string& name : reloadedNames) {
+        LogInfo("Pack '%s' files changed on disk; reloading into fresh slab memory in background.", name.c_str());
+    }
+    const unsigned totalQueued = queuedNew + static_cast<unsigned>(reloadedNames.size());
+    if (totalQueued > 0 && g_PreloadWake) {
         ::SetEvent(g_PreloadWake);
-        LogInfo("Preloading %u pack folder(s) on a background thread. This call is not waiting for the disk read.",
-            queued);
+        if (queuedNew > 0) {
+            LogInfo("Preloading %u pack folder(s) on a background thread. This call is not waiting for the disk read.",
+                queuedNew);
+        }
     }
 }
 
@@ -1227,7 +1455,7 @@ void StopPreloadThread() {
     }
 }
 
-bool CopyReadyPack(const std::string& pack, std::vector<CachedCue>& out, bool& logWait) {
+bool AppendReadyPackViews(const std::string& pack, std::vector<ral::PackCueView>& ordered, bool& logWait) {
     CacheLock cache;
     logWait = false;
     for (CachedPack& row : g_Cache) {
@@ -1241,7 +1469,20 @@ bool CopyReadyPack(const std::string& pack, std::vector<CachedCue>& out, bool& l
             }
             return false;
         }
-        out = row.cues;
+        for (const CachedCue& cue : row.cues) {
+            if (!cue.accepted || !cue.block || cue.size == 0 || cue.capacity < cue.size) {
+                continue;
+            }
+            ral::PackCueView view;
+            view.packName = pack;
+            view.fileName = cue.fileName;
+            view.mediaId = cue.mediaId;
+            view.accepted = true;
+            view.block = cue.block;
+            view.size = cue.size;
+            view.capacity = cue.capacity;
+            ordered.push_back(view);
+        }
         return true;
     }
     for (const std::string& name : g_LoggedUnknownPacks) {
@@ -1254,11 +1495,13 @@ bool CopyReadyPack(const std::string& pack, std::vector<CachedCue>& out, bool& l
     return false;
 }
 
-void InstallPackStackLocked(
+bool InstallPackStackLocked(
     const std::vector<std::string>& packs,
     int planeId,
+    void* planeActor,
+    LONG gen,
     const std::string& planeKey,
-    const std::string& eventName,
+    const std::string& triggerName,
     bool forceReapply)
 {
     void* index = ReadMediaIndex();
@@ -1269,43 +1512,33 @@ void InstallPackStackLocked(
             LogInfo("Media index is not ready. Pack stack was not installed.");
             g_State.loggedIndexMiss = true;
         }
-        return;
+        return false;
     }
     probe.Release();
+    g_State.loggedIndexMiss = false;
 
     std::vector<ral::PackCueView> ordered;
     for (const std::string& pack : packs) {
-        std::vector<CachedCue> cues;
         bool logWait = false;
-        if (!CopyReadyPack(pack, cues, logWait)) {
+        if (!AppendReadyPackViews(pack, ordered, logWait)) {
             if (logWait) {
-                LogInfo("Pack '%s' is still preloading. This alert was not fully swapped.", pack.c_str());
+                LogInfo("Pack '%s' is still preloading. This trigger was not fully swapped.", pack.c_str());
             }
-            // Keep previous install state; retry on next alert.
-            return;
-        }
-        for (const CachedCue& cue : cues) {
-            ral::PackCueView view;
-            view.packName = pack;
-            view.fileName = cue.fileName;
-            view.mediaId = cue.mediaId;
-            view.accepted = cue.accepted;
-            view.block = cue.block;
-            view.size = cue.size;
-            view.capacity = cue.capacity;
-            ordered.push_back(view);
+            // Keep previous install state; retry on next trigger.
+            return false;
         }
     }
 
     const std::vector<ral::MergedCue> merged = ral::MergePackStack(ordered);
     const std::string stackLabel = ral::FormatPackStack(packs);
     if (forceReapply || !g_State.packInstalled || g_State.installedPlaneId != planeId
+        || g_State.installedPlaneActor != planeActor
         || !ral::PackStacksEqual(g_State.installedPacks, packs))
     {
-        LogInfo("Plane %d (%s) alert %s: publishing merged stack [%s] (%u id(s)).",
+        LogInfo("Plane %d (%s) via %s: publishing merged stack [%s] (%u id(s)).",
             planeId,
             planeKey.empty() ? "-" : planeKey.c_str(),
-            eventName.empty() ? "-" : eventName.c_str(),
+            triggerName.empty() ? "-" : triggerName.c_str(),
             stackLabel.c_str(),
             static_cast<unsigned>(merged.size()));
     }
@@ -1338,95 +1571,67 @@ void InstallPackStackLocked(
             LogInfo("Media slots were not written. Pack stack stays unfinished.");
             g_State.loggedIndexMiss = true;
         }
-        return;
+        return false;
     }
 
     g_State.packInstalled = true;
     g_State.installedPlaneId = planeId;
+    g_State.installedPlaneActor = planeActor;
+    g_State.installedGeneration = gen;
     g_State.installedPacks = packs;
     g_State.pendingIds = stillPending;
     g_State.planeFinished = stillPending.empty();
     if (!stillPending.empty()) {
-        LogInfo("Plane %d stack still has %u pending id(s). Will retry on the next alert.",
+        LogInfo("Plane %d stack still has %u pending id(s). Will retry on the next sound post.",
             planeId, static_cast<unsigned>(stillPending.size()));
     }
+    return g_State.planeFinished;
 }
 
-void FreeUninstalledBlocks() {
-    std::vector<void*> blocks;
-    {
-        CacheLock cache;
-        for (const CachedPack& pack : g_Cache) {
-            for (const CachedCue& cue : pack.cues) {
-                if (cue.block) {
-                    blocks.push_back(cue.block);
-                }
-            }
-        }
+bool CanSafelyFreeSlabsLocked() {
+    SlabTable* table = LoadSlabTableAcquire();
+    if (!table || table->count == 0) {
+        return true;
     }
-    if (blocks.empty()) {
-        return;
+    if (g_State.slots.empty()) {
+        return true;
     }
-
-    std::vector<ral::LiveSlot> live;
-    bool complete = true;
     void* index = ReadMediaIndex();
     IndexLock guard;
     if (!IndexUsable(index) || !guard.Acquire(index)) {
-        LogInfo("Published buffers were left allocated. The media locks were not taken.");
-        return;
+        LogInfo("Published slab buffers were left allocated. The media locks were not taken.");
+        return false;
     }
+    std::vector<ral::SlotShutdownState> states;
+    states.reserve(g_State.slots.size());
     for (const auto& kv : g_State.slots) {
-        ral::LiveSlot slot;
-        if (!kv.second.saved) {
-            live.push_back(slot);
-            continue;
-        }
+        ral::SlotShutdownState st;
+        st.saved = kv.second.saved;
         void* entry = FindMediaEntry(index, kv.first);
-        if (!entry) {
-            complete = false;
-            break;
+        if (entry) {
+            auto* raw = static_cast<std::uint8_t*>(entry);
+            st.entryFound = true;
+            st.livePtr = *reinterpret_cast<void**>(raw);
+            st.numSources = *reinterpret_cast<std::uint32_t*>(raw + rwrgame::kMediaEntryNumSources);
+            st.refCount = *reinterpret_cast<std::uint32_t*>(raw + rwrgame::kMediaEntryRefCount);
         }
-        auto* raw = static_cast<std::uint8_t*>(entry);
-        slot.ptr = *reinterpret_cast<void**>(raw);
-        slot.size = *reinterpret_cast<std::uint32_t*>(raw + rwrgame::kMediaEntrySize);
-        slot.high = *reinterpret_cast<std::uint32_t*>(raw + rwrgame::kMediaEntryHigh);
-        live.push_back(slot);
+        states.push_back(st);
     }
     guard.Release();
 
-    const std::vector<ral::BlockFreePlan> plans = ral::PlanBlockFrees(
-        blocks.data(),
-        blocks.size(),
-        live.empty() ? nullptr : live.data(),
-        live.size(),
-        complete);
-    unsigned kept = 0;
-    for (const ral::BlockFreePlan& plan : plans) {
-        if (!plan.data) {
-            continue;
-        }
-        if (!plan.freeIt) {
-            ++kept;
-            continue;
-        }
-        ReleasePrivateBlock(plan.data);
-        CacheLock cache;
-        for (CachedPack& pack : g_Cache) {
-            for (CachedCue& cue : pack.cues) {
-                if (cue.block == plan.data) {
-                    cue.block = nullptr;
-                }
-            }
-        }
+    const bool safe = ral::CanFreeSlabsOnShutdown(
+        table->ranges,
+        table->count,
+        states.empty() ? nullptr : states.data(),
+        states.size(),
+        true);
+    if (!safe) {
+        LogInfo("Published slab buffers were left allocated. A media slot or active playing voice still references them.");
     }
-    if (kept > 0) {
-        LogInfo("Left %u published buffer(s) allocated. A media slot still points at them, or the slot could not be re-read.",
-            kept);
-    }
+    return safe;
 }
 
-void RestoreUnlistedLocked(int planeId, const std::string& planeKey) {
+bool RestoreUnlistedLocked(int planeId, const std::string& planeKey, const std::string& triggerName) {
     std::vector<SlotEdit> edits;
     for (const auto& kv : g_State.slots) {
         QueueRestore(edits, kv.first);
@@ -1437,15 +1642,21 @@ void RestoreUnlistedLocked(int planeId, const std::string& planeKey) {
             LogInfo("Original media pointers were not restored. Plane %d stays on the installed stack.", planeId);
             g_State.loggedIndexMiss = true;
         }
-        return;
+        return false;
     }
+    g_State.loggedIndexMiss = false;
     g_State.packInstalled = false;
     g_State.planeFinished = false;
     g_State.installedPlaneId = -1;
+    g_State.installedPlaneActor = nullptr;
+    g_State.installedGeneration = 0;
     g_State.installedPacks.clear();
     g_State.pendingIds.clear();
-    LogInfo("Plane %d (%s) is unlisted. Restored the original media pointer and size.",
-        planeId, planeKey.empty() ? "-" : planeKey.c_str());
+    LogInfo("Plane %d (%s) via %s is unlisted. Restored the original media pointer and size.",
+        planeId,
+        planeKey.empty() ? "-" : planeKey.c_str(),
+        triggerName.empty() ? "-" : triggerName.c_str());
+    return true;
 }
 
 bool RestoreSavedSlots() {
@@ -1460,6 +1671,106 @@ bool RestoreSavedSlots() {
     return ApplySlotEdits(edits, unusedPending);
 }
 
+void SyncPlaneAudio(void* planeActor, void* actorClass, int planeId, const std::string& triggerName) {
+    if (!planeActor || planeId < 0) {
+        return;
+    }
+    std::string planeKey;
+    bool haveCachedKey = false;
+    {
+        CsLock lock(g_State.cs);
+        const LONG gen = LoadConfigGenAcquire();
+        if (g_State.syncedPlaneActor == planeActor
+            && g_State.syncedPlaneId == planeId
+            && g_State.syncedGeneration == gen
+            && g_State.planeFinished)
+        {
+            PublishFastSync(planeActor, actorClass, planeId, gen, true);
+            return;
+        }
+        const auto it = g_State.planeStringCache.find(planeId);
+        if (it != g_State.planeStringCache.end()) {
+            planeKey = it->second;
+            haveCachedKey = true;
+        }
+    }
+
+    if (!haveCachedKey) {
+        planeKey = ResolvePlaneString(planeId);
+    }
+
+    CsLock lock(g_State.cs);
+    if (!haveCachedKey && !planeKey.empty()) {
+        g_State.planeStringCache[planeId] = planeKey;
+    }
+    const LONG gen = LoadConfigGenAcquire();
+    if (g_State.syncedPlaneActor == planeActor
+        && g_State.syncedPlaneId == planeId
+        && g_State.syncedGeneration == gen
+        && g_State.planeFinished)
+    {
+        PublishFastSync(planeActor, actorClass, planeId, gen, true);
+        return;
+    }
+
+    std::vector<std::string> packs;
+    const bool found = ral::QueryPackStack(
+        g_State.cfg,
+        planeKey.empty() ? nullptr : planeKey.c_str(),
+        planeId,
+        packs);
+    if (!found) {
+        if (g_State.packInstalled) {
+            if (!RestoreUnlistedLocked(planeId, planeKey, triggerName)) {
+                ClearFastSync();
+                return;
+            }
+        }
+        g_State.planeFinished = true;
+        g_State.syncedPlaneActor = planeActor;
+        g_State.syncedPlaneId = planeId;
+        g_State.syncedGeneration = gen;
+        PublishFastSync(planeActor, actorClass, planeId, gen, true);
+        return;
+    }
+
+    const bool samePlane = g_State.packInstalled && g_State.installedPlaneId == planeId;
+    const bool sameActor = samePlane && g_State.installedPlaneActor == planeActor;
+    const bool sameStack = samePlane && ral::PackStacksEqual(g_State.installedPacks, packs);
+    const bool sameGen = samePlane && g_State.installedGeneration == gen;
+    const bool needApply = !sameActor || !sameStack || !sameGen || !g_State.planeFinished;
+    if (needApply) {
+        const bool finished = InstallPackStackLocked(
+            packs, planeId, planeActor, gen, planeKey, triggerName, !sameStack || !sameActor);
+        if (!finished) {
+            ClearFastSync();
+            return;
+        }
+    }
+    g_State.syncedPlaneActor = planeActor;
+    g_State.syncedPlaneId = planeId;
+    g_State.syncedGeneration = gen;
+    PublishFastSync(planeActor, actorClass, planeId, gen, true);
+}
+
+void __fastcall Hook_HudWidgetInit(void* widget) {
+    auto* original = g_State.detHudWidgetInit.Original<HudWidgetInitFn>();
+    original(widget);
+    if (!widget || !hook::IsCommittedReadable(widget, static_cast<std::size_t>(rwrgame::kWidgetPlayerPlane) + sizeof(void*))) {
+        return;
+    }
+    void* plane = *reinterpret_cast<void**>(
+        static_cast<std::uint8_t*>(widget) + rwrgame::kWidgetPlayerPlane);
+    void* objClass = nullptr;
+    if (!plane || !IsChildOfPlayerPlane(plane, &objClass)) {
+        return;
+    }
+    int planeId = -1;
+    if (ReadPlaneId(plane, &planeId) && planeId >= 0) {
+        SyncPlaneAudio(plane, objClass, planeId, "HUD_Init");
+    }
+}
+
 int __fastcall Hook_AlertPost(
     void* context,
     void* component,
@@ -1468,31 +1779,36 @@ int __fastcall Hook_AlertPost(
     unsigned char bus)
 {
     auto* original = g_State.detAlertPost.Original<AlertPostFn>();
-    wchar_t eventName[128] = {};
-    const int nameChars = CopyEventChars(sharedName, eventName, 128);
-    if (nameChars > 0 && ral::IsAlertEventName(eventName, nameChars) && IsChildOfPlayerPlane(component)) {
-        int planeId = -1;
-        if (ReadPlaneId(component, &planeId) && planeId >= 0) {
-            const std::string planeKey = ResolvePlaneString(planeId);
-            const std::string event = NarrowAscii(eventName, nameChars);
-            CsLock lock(g_State.cs);
-            std::vector<std::string> packs;
-            const bool found = ral::QueryPackStack(
-                g_State.cfg,
-                planeKey.empty() ? nullptr : planeKey.c_str(),
-                planeId,
-                packs);
-            if (!found) {
-                if (g_State.packInstalled) {
-                    RestoreUnlistedLocked(planeId, planeKey);
+    if (!component) {
+        return original(context, component, flag, sharedName, bus);
+    }
+
+    // Zero-syscall steady-state fast path when this exact local APlayerPlane* is already synced.
+    if (g_FastFinished != 0) {
+        _ReadBarrier();
+        if (component == g_FastActor && g_FastSyncedGen == g_ConfigGen) {
+            void* objClass = *reinterpret_cast<void**>(
+                static_cast<unsigned char*>(component) + rwrgame::kObjectClass);
+            if (objClass == g_FastActorClass) {
+                const int livePlaneId = *reinterpret_cast<const int*>(
+                    static_cast<const unsigned char*>(component) + rwrgame::kPlaneId);
+                if (livePlaneId == static_cast<int>(g_FastPlaneId)) {
+                    return original(context, component, flag, sharedName, bus);
                 }
-            } else {
-                const bool samePlane = g_State.packInstalled && g_State.installedPlaneId == planeId;
-                const bool sameStack = samePlane && ral::PackStacksEqual(g_State.installedPacks, packs);
-                const bool needApply = !samePlane || !sameStack || !g_State.planeFinished;
-                if (needApply) {
-                    InstallPackStackLocked(packs, planeId, planeKey, event, !sameStack);
-                }
+            }
+        }
+    }
+
+    void* objClass = nullptr;
+    if (IsChildOfPlayerPlane(component, &objClass)) {
+        wchar_t eventName[128] = {};
+        const int nameChars = CopyEventChars(sharedName, eventName, 128);
+        const bool knownAlert = nameChars > 0 && ral::IsAlertEventName(eventName, nameChars);
+        if (knownAlert || IsLocalPlayerPlane(component)) {
+            int planeId = -1;
+            if (ReadPlaneId(component, &planeId) && planeId >= 0) {
+                const std::string event = (nameChars > 0) ? NarrowAscii(eventName, nameChars) : std::string();
+                SyncPlaneAudio(component, objClass, planeId, event.empty() ? std::string("SoundPost") : event);
             }
         }
     }
@@ -1509,9 +1825,12 @@ static_assert(kFreeEpilogueJump + hook::kAbsJumpSize <= hook::kSlotSize, "free t
 using GameFreeFn = int(__fastcall*)(int heapId, void* block);
 
 int __fastcall Hook_GameFree(int heapId, void* block) {
-    // Free hook only loads the set pointer and searches — no media lock.
-    PublishedSet* set = LoadPublishedSet();
-    if (set && ral::PlanGameFree(block, set->slots, set->capacity) == ral::GameFreeAction::Skip) {
+    if (block == nullptr) {
+        return 1;
+    }
+    // Lock-free acquire read of immutable SlabTable; zero LOCK prefix and zero media lock.
+    SlabTable* table = LoadSlabTableAcquire();
+    if (table && ral::PlanGameFreeSlab(block, table->ranges, table->count) == ral::GameFreeAction::Skip) {
         return 1;
     }
     return reinterpret_cast<GameFreeFn>(g_Free.trampoline)(heapId, block);
@@ -1592,29 +1911,72 @@ void UninstallGameFree() {
     g_Free.trampoline = nullptr;
 }
 
-void DestroyPoolIfFreeHookIsGone() {
+int CountInstalledHooks() {
+    int count = 0;
+    if (g_State.detAlertPost.IsInstalled()) {
+        ++count;
+    }
+    if (g_State.detHudWidgetInit.IsInstalled()) {
+        ++count;
+    }
     if (g_Free.installed) {
-        g_State.hooksCount = 1;
+        ++count;
+    }
+    return count;
+}
+
+bool VerifyTargetPeHeader(const std::uint8_t* base) {
+    if (!base || !hook::IsCommittedReadable(base, sizeof(IMAGE_DOS_HEADER))) {
+        return false;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE
+        || dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER))
+        || dos->e_lfanew > 0x1000)
+    {
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+    if (!hook::IsCommittedReadable(nt, sizeof(IMAGE_NT_HEADERS64))) {
+        return false;
+    }
+    if (nt->Signature != IMAGE_NT_SIGNATURE
+        || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64
+        || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    {
+        return false;
+    }
+    return nt->FileHeader.TimeDateStamp == rwrgame::kExpectedTimeDateStamp
+        && nt->OptionalHeader.SizeOfImage == rwrgame::kExpectedSizeOfImage;
+}
+
+void DestroyPoolIfFreeHookIsGone() {
+    g_State.hooksCount = CountInstalledHooks();
+    if (g_State.hooksCount > 0) {
         return;
     }
     g_State.pool.Destroy();
-    g_State.hooksCount = 0;
 }
 
 bool InstallAlertDetour() {
     HMODULE exe = ::GetModuleHandleW(nullptr);
     if (!exe) {
-        LogInfo("ERROR: GetModuleHandleW(nullptr) returned null. Alert post was not detoured.");
+        LogInfo("ERROR: GetModuleHandleW(nullptr) returned null. Detours were not installed.");
         return false;
     }
     auto* base = reinterpret_cast<std::uint8_t*>(exe);
+    if (!VerifyTargetPeHeader(base)) {
+        LogInfo("ERROR: Target executable does not match supported Ace7Game.exe build (TimeDateStamp=0x%08X, SizeOfImage=0x%08X). Detours were not installed.",
+            rwrgame::kExpectedTimeDateStamp, rwrgame::kExpectedSizeOfImage);
+        return false;
+    }
     g_State.gameBase = base;
-    if (!g_State.pool.Init(4)) {
-        LogInfo("ERROR: VirtualAlloc failed for trampoline pool. Alert post was not detoured.");
+    if (!g_State.pool.Init(6)) {
+        LogInfo("ERROR: VirtualAlloc failed for trampoline pool. Detours were not installed.");
         return false;
     }
     if (!g_State.pool.BeginWrite()) {
-        LogInfo("ERROR: VirtualProtect(PAGE_READWRITE) failed on trampoline pool. Alert post was not detoured.");
+        LogInfo("ERROR: VirtualProtect(PAGE_READWRITE) failed on trampoline pool. Detours were not installed.");
         DestroyPoolIfFreeHookIsGone();
         return false;
     }
@@ -1625,11 +1987,22 @@ bool InstallAlertDetour() {
             rwrgame::kAlertPostPrologue,
             sizeof(rwrgame::kAlertPostPrologue)))
     {
-        LogInfo("ERROR: Prologue mismatch at alert post 0x%08X. Alert post was not detoured.",
+        LogInfo("ERROR: Prologue mismatch at sound post 0x%08X. Detours were not installed.",
             rwrgame::kAlertPost);
         g_State.detAlertPost.DiscardPrepared();
         DestroyPoolIfFreeHookIsGone();
         return false;
+    }
+    const bool hudPrepared = g_State.detHudWidgetInit.Prepare(
+        g_State.pool,
+        base + rwrgame::kHudWidgetInit,
+        reinterpret_cast<void*>(&Hook_HudWidgetInit),
+        rwrgame::kHudWidgetInitPrologue,
+        sizeof(rwrgame::kHudWidgetInitPrologue));
+    if (!hudPrepared) {
+        LogInfo("WARN: Prologue mismatch at HUD init 0x%08X. Sortie-start publish skipped; falling back to sound-post hook.",
+            rwrgame::kHudWidgetInit);
+        g_State.detHudWidgetInit.DiscardPrepared();
     }
     const bool freeWasInstalled = g_Free.installed;
     if (!freeWasInstalled && !PrepareGameFree()) {
@@ -1637,32 +2010,40 @@ bool InstallAlertDetour() {
             rwrgame::kGameFree);
     }
     if (!g_State.pool.LockReadExec()) {
-        LogInfo("ERROR: VirtualProtect(PAGE_EXECUTE_READ) failed on trampoline pool. Alert post was not detoured.");
+        LogInfo("ERROR: VirtualProtect(PAGE_EXECUTE_READ) failed on trampoline pool. Detours were not installed.");
         g_State.detAlertPost.DiscardPrepared();
+        g_State.detHudWidgetInit.DiscardPrepared();
         DiscardGameFreePrepared();
         DestroyPoolIfFreeHookIsGone();
         return false;
     }
     if (!g_State.detAlertPost.Commit()) {
-        LogInfo("ERROR: Failed patching alert post 0x%08X.", rwrgame::kAlertPost);
+        LogInfo("ERROR: Failed patching sound post 0x%08X.", rwrgame::kAlertPost);
         g_State.detAlertPost.DiscardPrepared();
+        g_State.detHudWidgetInit.DiscardPrepared();
         DiscardGameFreePrepared();
         DestroyPoolIfFreeHookIsGone();
         return false;
     }
-    g_State.hooksCount = 1;
-    LogInfo("Detoured alert post 0x%08X. The seeker dispatcher is not detoured.", rwrgame::kAlertPost);
-    LogInfo("A listed plane publishes configs\\<pack>\\{prefix}_{id}.wav into the slots getter 0x%08X reads. Bank open 0x%08X is not called.",
+    LogInfo("Detoured sound post 0x%08X (HUD alerts, MachineV voices, and local player-plane cues).", rwrgame::kAlertPost);
+    if (hudPrepared) {
+        if (!g_State.detHudWidgetInit.Commit()) {
+            LogInfo("WARN: Failed patching HUD init 0x%08X.", rwrgame::kHudWidgetInit);
+            g_State.detHudWidgetInit.DiscardPrepared();
+        } else {
+            LogInfo("Detoured HUD init 0x%08X (publishes player plane stack on sortie start before cues fire).",
+                rwrgame::kHudWidgetInit);
+        }
+    }
+    LogInfo("A listed plane publishes configs\\<pack>\\{prefix}_{id}.wav/.wem into the slots getter 0x%08X reads. Bank open 0x%08X is not called.",
         rwrgame::kMediaGetter, rwrgame::kBankOpen);
     if (!freeWasInstalled && g_Free.prepared && !CommitGameFree()) {
         LogInfo("ERROR: Failed patching game free 0x%08X.", rwrgame::kGameFree);
     }
-    if (g_Free.installed) {
-        g_State.hooksCount = 2;
-        if (!freeWasInstalled) {
-            LogInfo("Detoured game free 0x%08X. A published buffer is not passed to it.", rwrgame::kGameFree);
-        }
+    if (g_Free.installed && !freeWasInstalled) {
+        LogInfo("Detoured game free 0x%08X. A published buffer is not passed to it.", rwrgame::kGameFree);
     }
+    g_State.hooksCount = CountInstalledHooks();
     return true;
 }
 
@@ -1672,13 +2053,18 @@ void RemoveAlertDetour(bool keepGameFree) {
     } else {
         g_State.detAlertPost.DiscardPrepared();
     }
+    if (g_State.detHudWidgetInit.IsInstalled()) {
+        g_State.detHudWidgetInit.Uninstall();
+    } else {
+        g_State.detHudWidgetInit.DiscardPrepared();
+    }
     if (keepGameFree && g_Free.installed) {
-        g_State.hooksCount = 1;
+        g_State.hooksCount = CountInstalledHooks();
         return;
     }
     UninstallGameFree();
     g_State.pool.Destroy();
-    g_State.hooksCount = 0;
+    g_State.hooksCount = CountInstalledHooks();
 }
 
 void UnhookAlertLeavingPool() {
@@ -1687,8 +2073,13 @@ void UnhookAlertLeavingPool() {
     } else {
         g_State.detAlertPost.DiscardPrepared();
     }
+    if (g_State.detHudWidgetInit.IsInstalled()) {
+        g_State.detHudWidgetInit.Uninstall();
+    } else {
+        g_State.detHudWidgetInit.DiscardPrepared();
+    }
     UninstallGameFree();
-    g_State.hooksCount = 0;
+    g_State.hooksCount = CountInstalledHooks();
 }
 
 } // namespace
@@ -1705,22 +2096,25 @@ int __stdcall RuntimeAudioLoader_Init() {
     InitPaths(g_State.selfModule);
     OpenLog();
     LogInfo("=== RuntimeAudioLoader v%s by %s initializing ===", kVersion, kAuthor);
-    LogInfo("A pack is a folder of {prefix}_{id}.wav under configs\\<Pack>\\. This DLL does not open a pack .bnk.");
+    LogInfo("A pack is a folder of {prefix}_{id}.wav/.wem under configs\\<Pack>\\. This DLL does not open a pack .bnk.");
 
     LoadConfigFromDiskLocked();
     LogMapLocked("Config", g_State.cfg.verboseLogging);
     InstallAlertDetour();
     ::InterlockedExchange(&g_PreloadStop, 0);
-    QueueConfiguredPacksLocked();
+    QueueConfiguredPacksLocked(false);
 
     g_State.active = true;
-    if (g_State.detAlertPost.IsInstalled() && g_Free.installed) {
-        LogInfo("=== RuntimeAudioLoader v%s active (alert post 0x%08X, game free 0x%08X) ===",
+    if (g_State.detAlertPost.IsInstalled() && g_State.detHudWidgetInit.IsInstalled() && g_Free.installed) {
+        LogInfo("=== RuntimeAudioLoader v%s active (sound post 0x%08X, HUD init 0x%08X, game free 0x%08X) ===",
+            kVersion, rwrgame::kAlertPost, rwrgame::kHudWidgetInit, rwrgame::kGameFree);
+    } else if (g_State.detAlertPost.IsInstalled() && g_Free.installed) {
+        LogInfo("=== RuntimeAudioLoader v%s active (sound post 0x%08X, game free 0x%08X) ===",
             kVersion, rwrgame::kAlertPost, rwrgame::kGameFree);
     } else if (g_State.detAlertPost.IsInstalled()) {
-        LogInfo("=== RuntimeAudioLoader v%s active (alert post 0x%08X) ===", kVersion, rwrgame::kAlertPost);
+        LogInfo("=== RuntimeAudioLoader v%s active (sound post 0x%08X) ===", kVersion, rwrgame::kAlertPost);
     } else {
-        LogInfo("=== RuntimeAudioLoader v%s active (pack map only; alert post was not detoured) ===", kVersion);
+        LogInfo("=== RuntimeAudioLoader v%s active (pack map only; hooks were not installed) ===", kVersion);
     }
     return 1;
 }
@@ -1731,14 +2125,23 @@ void __stdcall RuntimeAudioLoader_Shutdown() {
     }
     StopPreloadThread();
     CsLock lock(g_State.cs);
+    ClearFastSync();
+    ::InterlockedExchange(&g_PlaneClassReady, 0);
+    g_CachedPlaneClass = nullptr;
+    g_CachedParentChain = nullptr;
+    g_CachedParentNum = -1;
     if (g_State.initialized) {
         LogInfo("Shutting down RuntimeAudioLoader (%d hook(s)).", g_State.hooksCount);
-        if (!RestoreSavedSlots()) {
-            LogInfo("Original media pointers were not restored. Published buffers were left allocated.");
+        const bool restored = RestoreSavedSlots();
+        const bool canFreeSlabs = restored && CanSafelyFreeSlabsLocked();
+        if (!restored || !canFreeSlabs) {
+            if (!restored) {
+                LogInfo("Original media pointers were not restored. Published slab buffers were left allocated.");
+            }
             RemoveAlertDetour(true);
         } else {
-            FreeUninstalledBlocks();
             RemoveAlertDetour(false);
+            FreeAllSlabsAfterUnhook();
         }
     }
     {
@@ -1754,10 +2157,17 @@ void __stdcall RuntimeAudioLoader_Shutdown() {
     g_State.packInstalled = false;
     g_State.planeFinished = false;
     g_State.installedPlaneId = -1;
+    g_State.installedPlaneActor = nullptr;
+    g_State.installedGeneration = 0;
     g_State.installedPacks.clear();
     g_State.pendingIds.clear();
+    g_State.syncedPlaneActor = nullptr;
+    g_State.syncedPlaneId = -1;
+    g_State.syncedGeneration = 0;
+    ::InterlockedExchange(&g_ConfigGen, 1);
     g_State.loggedIndexMiss = false;
     g_State.slots.clear();
+    g_State.planeStringCache.clear();
     g_State.cfg = ral::Config();
     g_State.active = false;
     g_State.initialized = false;
@@ -1772,10 +2182,13 @@ int __stdcall RuntimeAudioLoader_Reload() {
     if (!g_State.initialized) {
         return 0;
     }
-    LogInfo("Reloading RuntimeAudioLoader.ini and configs\\*.ini. Reload does not rewrite a media slot.");
+    LogInfo("Reloading RuntimeAudioLoader.ini, configs\\*.ini, and checking pack folders for changed files.");
     LoadConfigFromDiskLocked();
+    g_State.planeStringCache.clear();
+    ClearFastSync();
+    ::InterlockedIncrement(&g_ConfigGen);
     LogMapLocked("Config", g_State.cfg.verboseLogging);
-    QueueConfiguredPacksLocked();
+    QueueConfiguredPacksLocked(true);
     return g_State.active ? 1 : 0;
 }
 
@@ -1784,8 +2197,8 @@ int __stdcall RuntimeAudioLoader_GetStatus() {
         return 0;
     }
     CsLock lock(g_State.cs);
-    LogInfo("Status: active=%d hooks=%d alertPost=0x%08X. Seeker path is not detoured.",
-        g_State.active ? 1 : 0, g_State.hooksCount, rwrgame::kAlertPost);
+    LogInfo("Status: active=%d hooks=%d soundPost=0x%08X hudInit=0x%08X.",
+        g_State.active ? 1 : 0, g_State.hooksCount, rwrgame::kAlertPost, rwrgame::kHudWidgetInit);
     if (g_State.packInstalled) {
         LogInfo("Installed PlaneID %d stack [%s] finished=%d pending=%u.",
             g_State.installedPlaneId,
@@ -1856,8 +2269,8 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         g_CacheCsReady = true;
         ::InitializeCriticalSection(&g_LogCs);
         g_LogCsReady = true;
-        ::InitializeCriticalSection(&g_PubCs);
-        g_PubCsReady = true;
+        ::InitializeCriticalSection(&g_SlabCs);
+        g_SlabCsReady = true;
     } else if (fdwReason == DLL_PROCESS_DETACH) {
         // Do not write a slot. Do not VirtualFree a published buffer.
         if (lpvReserved == nullptr) {

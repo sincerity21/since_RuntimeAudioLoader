@@ -1,10 +1,10 @@
 #pragma once
 
 // Media-id filenames for one pack folder. A file counts when its basename matches
-// {prefix}_{digits}.wav (case-insensitive). Digits after the LAST underscore before
-// .wav are the media id (strict base-10, fits uint32). The prefix is ignored.
-// Any other name is skipped. Two files with the same decimal: sort names
-// case-insensitively and keep the later one.
+// {prefix}_{digits}.wav or {prefix}_{digits}.wem (case-insensitive). Digits after the
+// LAST underscore before the extension are the media id (strict base-10, fits uint32).
+// The prefix is ignored. Any other name is skipped. Two files with the same decimal:
+// sort names case-insensitively and keep the later one.
 
 #include "config.h"
 
@@ -29,14 +29,22 @@ inline std::string CueFileBase(const std::string& name) {
     return ToLowerAscii(base);
 }
 
-// True when basename is {anything}_{digits}.wav. Digits must be non-empty, base-10,
-// and fit in uint32 (strtoul, end at NUL after the digit run).
+inline bool HasSupportedAudioExt(const std::string& lower) {
+    if (lower.size() < 4) {
+        return false;
+    }
+    return lower.compare(lower.size() - 4, 4, ".wav") == 0
+        || lower.compare(lower.size() - 4, 4, ".wem") == 0;
+}
+
+// True when basename is {anything}_{digits}.wav or {anything}_{digits}.wem. Digits must be
+// non-empty, base-10, and fit in uint32 (strtoul, end at NUL after the digit run).
 inline bool ParseMediaFileName(const std::string& name, std::uint32_t& outId) {
     const std::string key = CueFileBase(name);
     if (key.size() < 6) {
         return false;
     }
-    if (key.compare(key.size() - 4, 4, ".wav") != 0) {
+    if (!HasSupportedAudioExt(key)) {
         return false;
     }
     const std::string stem = key.substr(0, key.size() - 4);
