@@ -53,12 +53,12 @@ if not exist "%SDK_RC%" (
 set "INCLUDE=%VC_INC%;%SDK_ROOT%\Include\%SDK_VER%\ucrt;%SDK_ROOT%\Include\%SDK_VER%\um;%SDK_ROOT%\Include\%SDK_VER%\shared"
 set "LIB=%VC_LIB%;%SDK_ROOT%\Lib\%SDK_VER%\ucrt\x64;%SDK_ROOT%\Lib\%SDK_VER%\um\x64"
 
-echo [1/3] Compiling RuntimeAudioLoader.dll (Windows SDK %SDK_VER%, static /MT)...
+echo [1/3] Compiling RuntimeAudioLoader.dll [Post-Top Gun Version-Safe] (Windows SDK %SDK_VER%, static /MT)...
 "%SDK_RC%" /nologo /fo "%BUILD%\version.res" "%ROOT%src\version.rc"
 if errorlevel 1 exit /b 1
 
 "%MSVC_CL%" /nologo /c /O2 /MT /W4 /WX /EHsc /GR- /GS /GF /Gy ^
-    /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS ^
+    /DAC7_ENABLE_PORTABLE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS ^
     /Fo"%BUILD%\\" ^
     "%ROOT%src\dllmain.cpp"
 if errorlevel 1 exit /b 1
@@ -79,9 +79,9 @@ copy /y "%MODSRC%\RuntimeAudioLoader.txt" "%DIST%\RuntimeAudioLoader.txt" >nul
 copy /y "%MODSRC%\Scripts\main.lua" "%DIST%\Scripts\main.lua" >nul
 if exist "%MODSRC%\configs\*.ini" copy /y "%MODSRC%\configs\*.ini" "%DIST%\configs\" >nul
 
-echo [3/3] Building and running offline unit tests...
+echo [3/3] Building and running offline unit and portable parity tests...
 "%MSVC_CL%" /nologo /O2 /MT /W4 /WX /EHsc /GR- ^
-    /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS ^
+    /DAC7_ENABLE_PORTABLE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS ^
     /Fo"%BUILD%\test_core.obj" /Fe"%BUILD%\test_core.exe" ^
     "%ROOT%tests\test_core.cpp" kernel32.lib
 if errorlevel 1 exit /b 1

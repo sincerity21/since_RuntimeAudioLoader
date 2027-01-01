@@ -5,6 +5,11 @@
 #include "../src/game_rva.h"
 #include "../src/pack_cache.h"
 #include "../src/wav_bank.h"
+#ifdef AC7_ENABLE_PORTABLE
+#include "../src/ral_resolver.h"
+#include "../src/portable/hde64_reloc.h"
+#include "../src/portable/trampoline_v2.h"
+#endif
 
 #include <cstdint>
 #include <cstdio>
@@ -668,8 +673,14 @@ void CheckBankLayout(
     }
 }
 
-std::string VanillaWavPath() {
-    return "D:\\Modding\\ACE7\\(PROJECT)\\since_RWRAlertLoader\\extracted\\vanilla_wav\\06EA9485.wav";
+std::vector<std::uint8_t> MakeSyntheticVanillaDangerWav() {
+    std::vector<std::uint8_t> pcm(64u, 0u);
+    for (std::size_t i = 0; i < pcm.size(); i += 2u) {
+        const std::int16_t sample = static_cast<std::int16_t>((i * 512u) - 16384);
+        pcm[i] = static_cast<std::uint8_t>(sample & 0xFF);
+        pcm[i + 1u] = static_cast<std::uint8_t>((sample >> 8) & 0xFF);
+    }
+    return MakePcmWav(1, 22050, pcm, false);
 }
 
 std::vector<std::uint8_t> MakeWwiseBankPcm(
@@ -943,15 +954,8 @@ void TestWavBankLayout() {
     const ral::BankMedia floatMedia = ral::PrepareBankMedia(floating.data(), floating.size());
     CHECK(floatMedia.kind == ral::BankKind::Rejected);
 
-    std::ifstream vanilla(VanillaWavPath().c_str(), std::ios::binary);
-    CHECK(vanilla.is_open());
-    if (vanilla.is_open()) {
-        vanilla.seekg(0, std::ios::end);
-        const std::streamoff length = vanilla.tellg();
-        vanilla.seekg(0, std::ios::beg);
-        std::vector<std::uint8_t> file(static_cast<std::size_t>(length));
-        vanilla.read(reinterpret_cast<char*>(file.data()), length);
-        CHECK(vanilla.gcount() == length);
+    const std::vector<std::uint8_t> file = MakeSyntheticVanillaDangerWav();
+    {
         const ral::BankMedia fromVanilla = ral::PrepareBankMedia(file.data(), file.size());
         CHECK(fromVanilla.kind == ral::BankKind::Wrapped);
         CHECK(fromVanilla.channelCount == 1);
@@ -969,23 +973,7 @@ void TestWavBankLayout() {
 }
 
 std::vector<std::uint8_t> LoadVanillaDanger() {
-    std::ifstream vanilla(VanillaWavPath().c_str(), std::ios::binary);
-    CHECK(vanilla.is_open());
-    std::vector<std::uint8_t> file;
-    if (!vanilla.is_open()) {
-        return file;
-    }
-    vanilla.seekg(0, std::ios::end);
-    const std::streamoff length = vanilla.tellg();
-    vanilla.seekg(0, std::ios::beg);
-    if (length <= 0) {
-        CHECK(false);
-        return file;
-    }
-    file.resize(static_cast<std::size_t>(length));
-    vanilla.read(reinterpret_cast<char*>(file.data()), length);
-    CHECK(vanilla.gcount() == length);
-    return file;
+    return MakeSyntheticVanillaDangerWav();
 }
 
 void TestPreloadMatchesAlertWrap() {
@@ -1482,6 +1470,57 @@ void TestReferenceImagePrologues(const char* imagePath) {
         rwrgame::kGameFreeNullBytes,
         sizeof(rwrgame::kGameFreeNullBytes));
     Pass("ReferenceImagePrologues");
+
+#ifdef AC7_ENABLE_PORTABLE
+    {
+        const rwrgame::ResolvedSymbols sym = rwrgame::ResolveSymbolsHybrid(image.data(), image.size(), true);
+        CHECK(sym.valid && !sym.isFastPath);
+        CHECK(sym.alertPost == rwrgame::kAlertPost);
+        CHECK(sym.hudWidgetInit == rwrgame::kHudWidgetInit);
+        CHECK(sym.gameFree == rwrgame::kGameFree);
+        CHECK(sym.mediaGetter == rwrgame::kMediaGetter);
+        CHECK(sym.mediaIndex == rwrgame::kMediaIndex);
+        CHECK(sym.mediaLockObject == rwrgame::kMediaLockObject);
+        CHECK(sym.mediaLockFn == rwrgame::kMediaLockFn);
+        CHECK(sym.mediaUnlockFn == rwrgame::kMediaUnlockFn);
+        CHECK(sym.planeIdToPlaneStringId == rwrgame::kPlaneIdToPlaneStringId);
+        CHECK(sym.playerPlaneStaticClass == rwrgame::kPlayerPlaneStaticClass);
+        CHECK(sym.fstringResize == rwrgame::kFStringResizeUninitialized);
+        CHECK(sym.releaseFStringData == rwrgame::kReleaseFStringData);
+        CHECK(sym.gameDataManager == rwrgame::kGameDataManager);
+        CHECK(sym.widgetPlayerPlaneOff == rwrgame::kWidgetPlayerPlane);
+        CHECK(sym.mediaIndexLockOff == rwrgame::kMediaIndexLock);
+        CHECK(sym.mediaBucketsOff == rwrgame::kMediaBuckets);
+        CHECK(sym.mediaBucketCountOff == rwrgame::kMediaBucketCount);
+
+        // Verify HDE64 stealLen on all 3 hook targets (including kGameFree's short `74 50` jump).
+        std::size_t s1 = 0u, s2 = 0u, s3 = 0u;
+        CHECK(ac7p::ComputeSafeStealLen(image.data() + sym.alertPost, 32u, 14u, 32u, s1) && s1 >= 14u);
+        CHECK(ac7p::ComputeSafeStealLen(image.data() + sym.hudWidgetInit, 32u, 14u, 32u, s2) && s2 >= 14u);
+        CHECK(ac7p::ComputeSafeStealLen(image.data() + sym.gameFree, 32u, 14u, 32u, s3) && s3 == 14u);
+
+        // Chained-hook simulation: patch entry +0x00..+0x0F of all 3 hooked functions with FF 25
+        // and verify body-anchored resolution still achieves 100% exact parity.
+        const std::uint32_t hooks[3] = { sym.alertPost, sym.hudWidgetInit, sym.gameFree };
+        std::uint8_t saved[3][16];
+        for (int i = 0; i < 3; ++i) {
+            std::memcpy(saved[i], image.data() + hooks[i], 16u);
+            ac7p::WriteAbsJump(image.data() + hooks[i], reinterpret_cast<const void*>(0x123456789ABCDEF0ull));
+            image[hooks[i] + 14u] = 0x90u;
+            image[hooks[i] + 15u] = 0x90u;
+        }
+        const rwrgame::ResolvedSymbols chained = rwrgame::ResolveSymbolsHybrid(image.data(), image.size(), true);
+        CHECK(chained.valid &&
+              chained.alertPost == rwrgame::kAlertPost &&
+              chained.hudWidgetInit == rwrgame::kHudWidgetInit &&
+              chained.gameFree == rwrgame::kGameFree &&
+              chained.mediaIndex == rwrgame::kMediaIndex);
+        for (int i = 0; i < 3; ++i) {
+            std::memcpy(image.data() + hooks[i], saved[i], 16u);
+        }
+        Pass("ForcedPortableParityAndChainedHookResilience");
+    }
+#endif
 }
 
 } // namespace

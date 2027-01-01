@@ -1,4 +1,4 @@
-// RuntimeAudioLoader v1.1.0 by sincerity2103 — Win64 pack map, HUD init, and sound-post detours.
+// RuntimeAudioLoader v1.2.0 by sincerity2103 — Win64 pack map, HUD init, and sound-post detours.
 //
 // A pack is a folder of loose .wav/.wem files under configs\<Pack>\ named {prefix}_{id}.wav
 // or {prefix}_{id}.wem. Init starts a background thread that reads and prepares every
@@ -41,11 +41,15 @@
 #include "game_rva.h"
 #include "pack_cache.h"
 #include "trampoline.h"
+#ifdef AC7_ENABLE_PORTABLE
+#include "ral_resolver.h"
+#include "portable/trampoline_v2.h"
+#endif
 #include "wav_bank.h"
 
 namespace {
 
-constexpr const char* kVersion = "1.1.0";
+constexpr const char* kVersion = "1.2.0";
 constexpr const char* kAuthor  = "sincerity2103";
 constexpr std::uint64_t kMaxWavBytes = 64ull * 1024ull * 1024ull;
 constexpr std::uint64_t kLargePackBytes = 100ull * 1024ull * 1024ull;
@@ -82,9 +86,17 @@ struct State {
     ral::Config      cfg;
 
     std::uint8_t*    gameBase = nullptr;
+#ifdef AC7_ENABLE_PORTABLE
+    rwrgame::ResolvedSymbols syms = rwrgame::MakeNov2022Symbols();
+    ac7p::NearTrampolinePool pool;
+    ac7p::PortableDetour     detAlertPost;
+    ac7p::PortableDetour     detHudWidgetInit;
+    ac7p::PortableDetour     detGameFree;
+#else
     hook::TrampolinePool pool;
     hook::Detour     detAlertPost;
     hook::Detour     detHudWidgetInit;
+#endif
     int              hooksCount = 0;
 
     bool             packInstalled = false;
@@ -103,6 +115,40 @@ struct State {
 };
 
 State g_State;
+
+#ifdef AC7_ENABLE_PORTABLE
+inline std::uint32_t RvaAlertPost()              { return g_State.syms.alertPost; }
+inline std::uint32_t RvaHudWidgetInit()          { return g_State.syms.hudWidgetInit; }
+inline std::uint32_t RvaGameFree()               { return g_State.syms.gameFree; }
+inline std::uint32_t RvaMediaIndex()             { return g_State.syms.mediaIndex; }
+inline std::uint32_t RvaMediaLockObject()        { return g_State.syms.mediaLockObject; }
+inline std::uint32_t RvaMediaLockFn()            { return g_State.syms.mediaLockFn; }
+inline std::uint32_t RvaMediaUnlockFn()          { return g_State.syms.mediaUnlockFn; }
+inline std::uint32_t RvaPlaneIdToPlaneStringId() { return g_State.syms.planeIdToPlaneStringId; }
+inline std::uint32_t RvaPlayerPlaneStaticClass() { return g_State.syms.playerPlaneStaticClass; }
+inline std::uint32_t RvaReleaseFStringData()     { return g_State.syms.releaseFStringData; }
+inline std::uint32_t RvaGameDataManager()        { return g_State.syms.gameDataManager; }
+inline std::uint32_t OffWidgetPlayerPlane()      { return g_State.syms.widgetPlayerPlaneOff; }
+inline std::uint32_t OffMediaIndexLock()         { return g_State.syms.mediaIndexLockOff; }
+inline std::uint32_t OffMediaBuckets()           { return g_State.syms.mediaBucketsOff; }
+inline std::uint32_t OffMediaBucketCount()       { return g_State.syms.mediaBucketCountOff; }
+#else
+inline std::uint32_t RvaAlertPost()              { return rwrgame::kAlertPost; }
+inline std::uint32_t RvaHudWidgetInit()          { return rwrgame::kHudWidgetInit; }
+inline std::uint32_t RvaGameFree()               { return rwrgame::kGameFree; }
+inline std::uint32_t RvaMediaIndex()             { return rwrgame::kMediaIndex; }
+inline std::uint32_t RvaMediaLockObject()        { return rwrgame::kMediaLockObject; }
+inline std::uint32_t RvaMediaLockFn()            { return rwrgame::kMediaLockFn; }
+inline std::uint32_t RvaMediaUnlockFn()          { return rwrgame::kMediaUnlockFn; }
+inline std::uint32_t RvaPlaneIdToPlaneStringId() { return rwrgame::kPlaneIdToPlaneStringId; }
+inline std::uint32_t RvaPlayerPlaneStaticClass() { return rwrgame::kPlayerPlaneStaticClass; }
+inline std::uint32_t RvaReleaseFStringData()     { return rwrgame::kReleaseFStringData; }
+inline std::uint32_t RvaGameDataManager()        { return rwrgame::kGameDataManager; }
+inline std::uint32_t OffWidgetPlayerPlane()      { return rwrgame::kWidgetPlayerPlane; }
+inline std::uint32_t OffMediaIndexLock()         { return rwrgame::kMediaIndexLock; }
+inline std::uint32_t OffMediaBuckets()           { return rwrgame::kMediaBuckets; }
+inline std::uint32_t OffMediaBucketCount()       { return rwrgame::kMediaBucketCount; }
+#endif
 
 // Lock-free fast-path mirror for Hook_AlertPost steady-state gameplay.
 void* volatile g_FastActor = nullptr;
@@ -136,6 +182,7 @@ std::vector<SlabTable*> g_RetiredSlabTables;
 CRITICAL_SECTION    g_SlabCs;
 bool                g_SlabCsReady = false;
 
+#ifndef AC7_ENABLE_PORTABLE
 struct GameFreeDetour {
     std::uint8_t* target = nullptr;
     std::uint8_t* trampoline = nullptr;
@@ -145,6 +192,7 @@ struct GameFreeDetour {
 };
 
 GameFreeDetour g_Free;
+#endif
 
 void LogInfo(const char* fmt, ...);
 
@@ -581,7 +629,7 @@ bool EnsurePlaneClassCached(void*& outParentChain, int& outParentNum) {
     if (!base) {
         return false;
     }
-    auto* staticClass = reinterpret_cast<StaticClassFn>(base + rwrgame::kPlayerPlaneStaticClass);
+    auto* staticClass = reinterpret_cast<StaticClassFn>(base + RvaPlayerPlaneStaticClass());
     void* planeClass = staticClass();
     if (!planeClass || !hook::IsCommittedReadable(planeClass, rwrgame::kStructChainNum + sizeof(std::int32_t))) {
         return false;
@@ -648,20 +696,20 @@ bool ReadPlaneId(void* object, int* outId) {
 
 std::string ResolvePlaneString(int planeId) {
     std::uint8_t* base = g_State.gameBase;
-    if (!base || !hook::IsCommittedReadable(base + rwrgame::kGameDataManager, sizeof(void*))) {
+    if (!base || !hook::IsCommittedReadable(base + RvaGameDataManager(), sizeof(void*))) {
         return {};
     }
-    void* manager = *reinterpret_cast<void**>(base + rwrgame::kGameDataManager);
+    void* manager = *reinterpret_cast<void**>(base + RvaGameDataManager());
     if (!manager) {
         return {};
     }
 
     FString out = {};
-    auto* toString = reinterpret_cast<PlaneStringFn>(base + rwrgame::kPlaneIdToPlaneStringId);
+    auto* toString = reinterpret_cast<PlaneStringFn>(base + RvaPlaneIdToPlaneStringId());
     toString(&out, planeId);
     const std::string key = NarrowPlaneToken(out.Data, out.ArrayNum);
     if (out.Data) {
-        auto* release = reinterpret_cast<ReleaseFn>(base + rwrgame::kReleaseFStringData);
+        auto* release = reinterpret_cast<ReleaseFn>(base + RvaReleaseFStringData());
         release(out.Data);
         out.Data = nullptr;
     }
@@ -725,7 +773,7 @@ void* ReadMediaIndex() {
     if (!g_State.gameBase) {
         return nullptr;
     }
-    auto* slot = g_State.gameBase + rwrgame::kMediaIndex;
+    auto* slot = g_State.gameBase + RvaMediaIndex();
     if (!hook::IsCommittedReadable(slot, sizeof(void*))) {
         return nullptr;
     }
@@ -737,8 +785,8 @@ bool IndexUsable(void* index) {
         return false;
     }
     auto* base = static_cast<std::uint8_t*>(index);
-    const std::uint32_t count = *reinterpret_cast<std::uint32_t*>(base + rwrgame::kMediaBucketCount);
-    void* buckets = *reinterpret_cast<void**>(base + rwrgame::kMediaBuckets);
+    const std::uint32_t count = *reinterpret_cast<std::uint32_t*>(base + OffMediaBucketCount());
+    void* buckets = *reinterpret_cast<void**>(base + OffMediaBuckets());
     if (count == 0 || count > 1000000u || !buckets) {
         return false;
     }
@@ -758,13 +806,13 @@ struct IndexLock {
         if (!g_State.gameBase || !index) {
             return false;
         }
-        lockFn = reinterpret_cast<Fn>(ReadCodePointer(rwrgame::kMediaLockFn));
-        unlockFn = reinterpret_cast<Fn>(ReadCodePointer(rwrgame::kMediaUnlockFn));
+        lockFn = reinterpret_cast<Fn>(ReadCodePointer(RvaMediaLockFn()));
+        unlockFn = reinterpret_cast<Fn>(ReadCodePointer(RvaMediaUnlockFn()));
         if (!lockFn || !unlockFn) {
             return false;
         }
-        globalLock = g_State.gameBase + rwrgame::kMediaLockObject;
-        indexLock = static_cast<std::uint8_t*>(index) + rwrgame::kMediaIndexLock;
+        globalLock = g_State.gameBase + RvaMediaLockObject();
+        indexLock = static_cast<std::uint8_t*>(index) + OffMediaIndexLock();
         if (!hook::IsCommittedReadable(globalLock, 8) || !hook::IsCommittedReadable(indexLock, 8)) {
             return false;
         }
@@ -797,8 +845,8 @@ void* FindMediaEntry(void* index, std::uint32_t mediaId) {
         return nullptr;
     }
     auto* base = static_cast<std::uint8_t*>(index);
-    const std::uint32_t count = *reinterpret_cast<std::uint32_t*>(base + rwrgame::kMediaBucketCount);
-    void* buckets = *reinterpret_cast<void**>(base + rwrgame::kMediaBuckets);
+    const std::uint32_t count = *reinterpret_cast<std::uint32_t*>(base + OffMediaBucketCount());
+    void* buckets = *reinterpret_cast<void**>(base + OffMediaBuckets());
     const std::uint32_t bucket = mediaId % count;
     void* node = reinterpret_cast<void**>(buckets)[bucket];
     for (int steps = 0; node != nullptr && steps < 4096; ++steps) {
@@ -1756,11 +1804,11 @@ void SyncPlaneAudio(void* planeActor, void* actorClass, int planeId, const std::
 void __fastcall Hook_HudWidgetInit(void* widget) {
     auto* original = g_State.detHudWidgetInit.Original<HudWidgetInitFn>();
     original(widget);
-    if (!widget || !hook::IsCommittedReadable(widget, static_cast<std::size_t>(rwrgame::kWidgetPlayerPlane) + sizeof(void*))) {
+    if (!widget || !hook::IsCommittedReadable(widget, static_cast<std::size_t>(OffWidgetPlayerPlane()) + sizeof(void*))) {
         return;
     }
     void* plane = *reinterpret_cast<void**>(
-        static_cast<std::uint8_t*>(widget) + rwrgame::kWidgetPlayerPlane);
+        static_cast<std::uint8_t*>(widget) + OffWidgetPlayerPlane());
     void* objClass = nullptr;
     if (!plane || !IsChildOfPlayerPlane(plane, &objClass)) {
         return;
@@ -1815,13 +1863,6 @@ int __fastcall Hook_AlertPost(
     return original(context, component, flag, sharedName, bus);
 }
 
-constexpr std::size_t kFreePrefix = 12;
-constexpr std::size_t kFreeContinueJump = 14;
-constexpr std::size_t kFreeEpilogueJump = 28;
-static_assert(kFreePrefix + 2 == kFreeContinueJump, "free je");
-static_assert(kFreeEpilogueJump - kFreeContinueJump <= 127, "free je disp");
-static_assert(kFreeEpilogueJump + hook::kAbsJumpSize <= hook::kSlotSize, "free trampoline");
-
 using GameFreeFn = int(__fastcall*)(int heapId, void* block);
 
 int __fastcall Hook_GameFree(int heapId, void* block) {
@@ -1833,8 +1874,20 @@ int __fastcall Hook_GameFree(int heapId, void* block) {
     if (table && ral::PlanGameFreeSlab(block, table->ranges, table->count) == ral::GameFreeAction::Skip) {
         return 1;
     }
+#ifdef AC7_ENABLE_PORTABLE
+    return g_State.detGameFree.Original<GameFreeFn>()(heapId, block);
+#else
     return reinterpret_cast<GameFreeFn>(g_Free.trampoline)(heapId, block);
+#endif
 }
+
+#ifndef AC7_ENABLE_PORTABLE
+constexpr std::size_t kFreePrefix = 12;
+constexpr std::size_t kFreeContinueJump = 14;
+constexpr std::size_t kFreeEpilogueJump = 28;
+static_assert(kFreePrefix + 2 == kFreeContinueJump, "free je");
+static_assert(kFreeEpilogueJump - kFreeContinueJump <= 127, "free je disp");
+static_assert(kFreeEpilogueJump + hook::kAbsJumpSize <= hook::kSlotSize, "free trampoline");
 
 void DiscardGameFreePrepared() {
     if (g_Free.installed) {
@@ -1910,6 +1963,15 @@ void UninstallGameFree() {
     g_Free.target = nullptr;
     g_Free.trampoline = nullptr;
 }
+#endif
+
+bool IsGameFreeInstalled() {
+#ifdef AC7_ENABLE_PORTABLE
+    return g_State.detGameFree.IsInstalled();
+#else
+    return g_Free.installed;
+#endif
+}
 
 int CountInstalledHooks() {
     int count = 0;
@@ -1919,12 +1981,13 @@ int CountInstalledHooks() {
     if (g_State.detHudWidgetInit.IsInstalled()) {
         ++count;
     }
-    if (g_Free.installed) {
+    if (IsGameFreeInstalled()) {
         ++count;
     }
     return count;
 }
 
+#ifndef AC7_ENABLE_PORTABLE
 bool VerifyTargetPeHeader(const std::uint8_t* base) {
     if (!base || !hook::IsCommittedReadable(base, sizeof(IMAGE_DOS_HEADER))) {
         return false;
@@ -1949,6 +2012,7 @@ bool VerifyTargetPeHeader(const std::uint8_t* base) {
     return nt->FileHeader.TimeDateStamp == rwrgame::kExpectedTimeDateStamp
         && nt->OptionalHeader.SizeOfImage == rwrgame::kExpectedSizeOfImage;
 }
+#endif
 
 void DestroyPoolIfFreeHookIsGone() {
     g_State.hooksCount = CountInstalledHooks();
@@ -1965,6 +2029,103 @@ bool InstallAlertDetour() {
         return false;
     }
     auto* base = reinterpret_cast<std::uint8_t*>(exe);
+#ifdef AC7_ENABLE_PORTABLE
+    ac7p::PeImageInfo pe;
+    if (!ac7p::ParsePeImage(base, 0u, pe)) {
+        LogInfo("ERROR: Invalid 64-bit PE host image. Detours were not installed.");
+        return false;
+    }
+    const rwrgame::ResolvedSymbols resolved = rwrgame::ResolveSymbolsHybrid(base, 0u, false);
+    if (!resolved.valid) {
+        LogInfo("ERROR: Portable resolver refused host build (TDS=0x%08X Size=0x%08X, reason=%s). Detours were not installed.",
+            pe.timeDateStamp, pe.sizeOfImage, resolved.failReason ? resolved.failReason : "unknown");
+        return false;
+    }
+    g_State.syms = resolved;
+    g_State.gameBase = base;
+    if (resolved.isFastPath) {
+        LogInfo("Verified Nov 2022 fast path (TDS=0x%08X Size=0x%08X).", pe.timeDateStamp, pe.sizeOfImage);
+    } else {
+        LogInfo("Portable resolver matched Ace7Game.exe (TDS=0x%08X Size=0x%08X): Alert=0x%08X HudInit=0x%08X Free=0x%08X MediaIdx=0x%08X.",
+            pe.timeDateStamp, pe.sizeOfImage,
+            resolved.alertPost, resolved.hudWidgetInit, resolved.gameFree, resolved.mediaIndex);
+    }
+    if (!g_State.pool.InitNear(base, 6)) {
+        LogInfo("ERROR: NearTrampolinePool InitNear failed. Detours were not installed.");
+        return false;
+    }
+    const bool alertPrepared = resolved.isFastPath
+        ? g_State.detAlertPost.PrepareVerified(
+            g_State.pool, base + resolved.alertPost, reinterpret_cast<void*>(&Hook_AlertPost),
+            rwrgame::kAlertPostPrologue, sizeof(rwrgame::kAlertPostPrologue))
+        : g_State.detAlertPost.PrepareDynamic(
+            g_State.pool, base + resolved.alertPost, reinterpret_cast<void*>(&Hook_AlertPost));
+    if (!alertPrepared) {
+        LogInfo("ERROR: Failed preparing sound post hook 0x%08X. Detours were not installed.", resolved.alertPost);
+        g_State.detAlertPost.DiscardPrepared();
+        DestroyPoolIfFreeHookIsGone();
+        return false;
+    }
+    const bool hudPrepared = resolved.isFastPath
+        ? g_State.detHudWidgetInit.PrepareVerified(
+            g_State.pool, base + resolved.hudWidgetInit, reinterpret_cast<void*>(&Hook_HudWidgetInit),
+            rwrgame::kHudWidgetInitPrologue, sizeof(rwrgame::kHudWidgetInitPrologue))
+        : g_State.detHudWidgetInit.PrepareDynamic(
+            g_State.pool, base + resolved.hudWidgetInit, reinterpret_cast<void*>(&Hook_HudWidgetInit));
+    if (!hudPrepared) {
+        LogInfo("WARN: Failed preparing HUD init hook 0x%08X; falling back to sound-post hook.", resolved.hudWidgetInit);
+        g_State.detHudWidgetInit.DiscardPrepared();
+    }
+    const bool freeWasInstalled = g_State.detGameFree.IsInstalled();
+    const bool freePrepared = !freeWasInstalled && (resolved.isFastPath
+        ? g_State.detGameFree.PrepareVerified(
+            g_State.pool, base + resolved.gameFree, reinterpret_cast<void*>(&Hook_GameFree),
+            rwrgame::kGameFreePrologue, sizeof(rwrgame::kGameFreePrologue))
+        : g_State.detGameFree.PrepareDynamic(
+            g_State.pool, base + resolved.gameFree, reinterpret_cast<void*>(&Hook_GameFree)));
+    if (!freeWasInstalled && !freePrepared) {
+        LogInfo("ERROR: Failed preparing game free hook 0x%08X. A published buffer can still be freed on quit.",
+            resolved.gameFree);
+        g_State.detGameFree.DiscardPrepared();
+    }
+    if (!g_State.pool.LockReadExec()) {
+        LogInfo("ERROR: VirtualProtect(PAGE_EXECUTE_READ) failed on trampoline pool. Detours were not installed.");
+        g_State.detAlertPost.DiscardPrepared();
+        g_State.detHudWidgetInit.DiscardPrepared();
+        g_State.detGameFree.DiscardPrepared();
+        DestroyPoolIfFreeHookIsGone();
+        return false;
+    }
+    if (!g_State.detAlertPost.Commit()) {
+        LogInfo("ERROR: Failed patching sound post 0x%08X.", resolved.alertPost);
+        g_State.detAlertPost.DiscardPrepared();
+        g_State.detHudWidgetInit.DiscardPrepared();
+        g_State.detGameFree.DiscardPrepared();
+        DestroyPoolIfFreeHookIsGone();
+        return false;
+    }
+    LogInfo("Detoured sound post 0x%08X (mode=%s).", resolved.alertPost, resolved.isFastPath ? "fast" : "portable");
+    if (hudPrepared) {
+        if (!g_State.detHudWidgetInit.Commit()) {
+            LogInfo("WARN: Failed patching HUD init 0x%08X.", resolved.hudWidgetInit);
+            g_State.detHudWidgetInit.DiscardPrepared();
+        } else {
+            LogInfo("Detoured HUD init 0x%08X (publishes player plane stack on sortie start before cues fire).",
+                resolved.hudWidgetInit);
+        }
+    }
+    LogInfo("A listed plane publishes configs\\<pack>\\{prefix}_{id}.wav/.wem into the slots getter 0x%08X reads.",
+        resolved.mediaGetter);
+    if (!freeWasInstalled && freePrepared && !g_State.detGameFree.Commit()) {
+        LogInfo("ERROR: Failed patching game free 0x%08X.", resolved.gameFree);
+    }
+    if (g_State.detGameFree.IsInstalled() && !freeWasInstalled) {
+        LogInfo("Detoured game free 0x%08X (stolen=%u B). A published buffer is not passed to it.",
+            resolved.gameFree, static_cast<unsigned>(g_State.detGameFree.StolenLen()));
+    }
+    g_State.hooksCount = CountInstalledHooks();
+    return true;
+#else
     if (!VerifyTargetPeHeader(base)) {
         LogInfo("ERROR: Target executable does not match supported Ace7Game.exe build (TimeDateStamp=0x%08X, SizeOfImage=0x%08X). Detours were not installed.",
             rwrgame::kExpectedTimeDateStamp, rwrgame::kExpectedSizeOfImage);
@@ -2045,6 +2206,7 @@ bool InstallAlertDetour() {
     }
     g_State.hooksCount = CountInstalledHooks();
     return true;
+#endif
 }
 
 void RemoveAlertDetour(bool keepGameFree) {
@@ -2058,11 +2220,19 @@ void RemoveAlertDetour(bool keepGameFree) {
     } else {
         g_State.detHudWidgetInit.DiscardPrepared();
     }
-    if (keepGameFree && g_Free.installed) {
+    if (keepGameFree && IsGameFreeInstalled()) {
         g_State.hooksCount = CountInstalledHooks();
         return;
     }
+#ifdef AC7_ENABLE_PORTABLE
+    if (g_State.detGameFree.IsInstalled()) {
+        g_State.detGameFree.Uninstall();
+    } else {
+        g_State.detGameFree.DiscardPrepared();
+    }
+#else
     UninstallGameFree();
+#endif
     g_State.pool.Destroy();
     g_State.hooksCount = CountInstalledHooks();
 }
@@ -2078,7 +2248,15 @@ void UnhookAlertLeavingPool() {
     } else {
         g_State.detHudWidgetInit.DiscardPrepared();
     }
+#ifdef AC7_ENABLE_PORTABLE
+    if (g_State.detGameFree.IsInstalled()) {
+        g_State.detGameFree.Uninstall();
+    } else {
+        g_State.detGameFree.DiscardPrepared();
+    }
+#else
     UninstallGameFree();
+#endif
     g_State.hooksCount = CountInstalledHooks();
 }
 
@@ -2095,7 +2273,11 @@ int __stdcall RuntimeAudioLoader_Init() {
 
     InitPaths(g_State.selfModule);
     OpenLog();
+#ifdef AC7_ENABLE_PORTABLE
+    LogInfo("=== RuntimeAudioLoader v%s (Portable) by %s initializing ===", kVersion, kAuthor);
+#else
     LogInfo("=== RuntimeAudioLoader v%s by %s initializing ===", kVersion, kAuthor);
+#endif
     LogInfo("A pack is a folder of {prefix}_{id}.wav/.wem under configs\\<Pack>\\. This DLL does not open a pack .bnk.");
 
     LoadConfigFromDiskLocked();
@@ -2105,14 +2287,14 @@ int __stdcall RuntimeAudioLoader_Init() {
     QueueConfiguredPacksLocked(false);
 
     g_State.active = true;
-    if (g_State.detAlertPost.IsInstalled() && g_State.detHudWidgetInit.IsInstalled() && g_Free.installed) {
+    if (g_State.detAlertPost.IsInstalled() && g_State.detHudWidgetInit.IsInstalled() && IsGameFreeInstalled()) {
         LogInfo("=== RuntimeAudioLoader v%s active (sound post 0x%08X, HUD init 0x%08X, game free 0x%08X) ===",
-            kVersion, rwrgame::kAlertPost, rwrgame::kHudWidgetInit, rwrgame::kGameFree);
-    } else if (g_State.detAlertPost.IsInstalled() && g_Free.installed) {
+            kVersion, RvaAlertPost(), RvaHudWidgetInit(), RvaGameFree());
+    } else if (g_State.detAlertPost.IsInstalled() && IsGameFreeInstalled()) {
         LogInfo("=== RuntimeAudioLoader v%s active (sound post 0x%08X, game free 0x%08X) ===",
-            kVersion, rwrgame::kAlertPost, rwrgame::kGameFree);
+            kVersion, RvaAlertPost(), RvaGameFree());
     } else if (g_State.detAlertPost.IsInstalled()) {
-        LogInfo("=== RuntimeAudioLoader v%s active (sound post 0x%08X) ===", kVersion, rwrgame::kAlertPost);
+        LogInfo("=== RuntimeAudioLoader v%s active (sound post 0x%08X) ===", kVersion, RvaAlertPost());
     } else {
         LogInfo("=== RuntimeAudioLoader v%s active (pack map only; hooks were not installed) ===", kVersion);
     }
@@ -2198,7 +2380,7 @@ int __stdcall RuntimeAudioLoader_GetStatus() {
     }
     CsLock lock(g_State.cs);
     LogInfo("Status: active=%d hooks=%d soundPost=0x%08X hudInit=0x%08X.",
-        g_State.active ? 1 : 0, g_State.hooksCount, rwrgame::kAlertPost, rwrgame::kHudWidgetInit);
+        g_State.active ? 1 : 0, g_State.hooksCount, RvaAlertPost(), RvaHudWidgetInit());
     if (g_State.packInstalled) {
         LogInfo("Installed PlaneID %d stack [%s] finished=%d pending=%u.",
             g_State.installedPlaneId,

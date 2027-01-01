@@ -1,8 +1,8 @@
 # RuntimeAudioLoader (`since_RuntimeAudioLoader`) — Runtime Wwise Media Pack Loader for Ace Combat 7
 
-Self-contained Win64 C++ runtime mod (with thin UE4SS v3 Lua shim) for *Ace Combat 7: Skies Unknown* (November 2022 build: `TimeDateStamp = 0x6362748E`, `SizeOfImage = 0x0441A000`, PDB GUID `BFEE1AE9FC774087834E9CCE6D7D07CA-1`).
+Self-contained Win64 C++ runtime mod (with thin UE4SS v3 Lua shim) for *Ace Combat 7: Skies Unknown* supporting **any Post-Top Gun build** (May 2022 `TimeDateStamp = 0x625D5729` onward, with instant fast-path on the November 2022 Steam build: `TimeDateStamp = 0x6362748E`, `SizeOfImage = 0x0441A000`, PDB GUID `BFEE1AE9FC774087834E9CCE6D7D07CA-1`).
 
-**RuntimeAudioLoader v1.1.0** publishes loose `{prefix}_{mediaId}.wav` and `{prefix}_{mediaId}.wem` packs into AC7's resident Wwise media table when you sortie or switch player aircraft — with **zero `.bnk` rebuilds** and **ACE7 `~mods`-style drop-in `configs\*.ini` stacking** (`~` sorts after `z`, later pack wins shared media IDs).
+**RuntimeAudioLoader v1.2.0** publishes loose `{prefix}_{mediaId}.wav` and `{prefix}_{mediaId}.wem` packs into AC7's resident Wwise media table when you sortie or switch player aircraft — with **zero `.bnk` rebuilds** and **ACE7 `~mods`-style drop-in `configs\*.ini` stacking** (`~` sorts after `z`, later pack wins shared media IDs).
 
 - **3 hooks total** (`0x003E5EF0`, `0x004B0980`, `0x022D9E80`), strict two-phase W^X trampoline pool, static CRT (`/MT`), imports **only `KERNEL32.dll`**, and uses 4 MB contiguous `VirtualAlloc` slabs with a lock-free `AK::MemoryMgr::Free` guard.
 - **Zero overlap** with `TrueOrdnance`, `UniversalPSM`, `UnifiedTargetMnK`, `SkipIntro`, or `VrHmcs`.
@@ -32,7 +32,7 @@ Self-contained Win64 C++ runtime mod (with thin UE4SS v3 Lua shim) for *Ace Comb
 
 ## Requirements
 
-- *Ace Combat 7: Skies Unknown* (latest November 2022 build: `TimeDateStamp = 0x6362748E`, `SizeOfImage = 0x0441A000`; verified via 64-bit PE header checks and exact hook prologue matching, with zero DRM/Steam checks).
+- *Ace Combat 7: Skies Unknown* (any Post-Top Gun build from May 2022 `TimeDateStamp = 0x625D5729` onward, including the latest November 2022 build `0x6362748E` / `SizeOfImage = 0x0441A000`; verified via 64-bit PE header + hook-prologue / dynamic resolver checks, with zero DRM/Steam checks).
 - [Unreal Engine 4 Scripting System (UE4SS)](https://www.nexusmods.com/acecombat7skiesunknown/mods/2474) by **kosnag, glgen & Rythus** (uploaded by **kosnagspb**)
 
 ---
@@ -57,7 +57,7 @@ Self-contained Win64 C++ runtime mod (with thin UE4SS v3 Lua shim) for *Ace Comb
    ```
    *(Keep your existing `dwmapi.dll` untouched.)*
 2. Launch the game and inspect `ue4ss\Mods\RuntimeAudioLoader\RuntimeAudioLoader.log` (opened with `_SH_DENYWR` shared read access):
-   - Expect `=== RuntimeAudioLoader v1.1.0 active (sound post 0x003E5EF0, HUD init 0x004B0980, game free 0x022D9E80) ===`.
+   - Expect `=== RuntimeAudioLoader v1.2.0 active (sound post 0x003E5EF0, HUD init 0x004B0980, game free 0x022D9E80) ===`.
 
 ---
 
@@ -104,13 +104,13 @@ Pack = pack_b
 
 ## Building from Source
 
-Requires MSVC 14.0 (VS 2015) x64 `cl.exe` and Windows 10 SDK (`10.0.22621.0`). Compiles with `/O2 /MT /W4 /WX` (zero warnings, static CRT, imports **only `KERNEL32.dll`**), stages `dist\RuntimeAudioLoader\`, and runs the offline test suite (`tests\test_core.cpp`):
+Requires MSVC 14.0 (VS 2015) x64 `cl.exe` and Windows 10 SDK (`10.0.22621.0`). Compiles the Post-Top Gun version-safe DLL (`/DAC7_ENABLE_PORTABLE /O2 /MT /W4 /WX`, zero warnings, static CRT, imports **only `KERNEL32.dll`**), stages `dist\RuntimeAudioLoader\`, and runs the offline test suite (`tests\test_core.cpp`):
 
 ```bat
 build.bat
 ```
 
-*(Developers can optionally pass a path to their own locally dumped November 2022 `Ace7Game.exe` memory image — `build.bat <path>` — to also run offline hook-prologue byte checks.)*
+Developers can optionally pass a path to their own locally dumped November 2022 `Ace7Game.exe` memory image (`build.bat <path>`) to run offline hook-prologue and forced portable-parity checks.
 
 ### Exports (`src/RuntimeAudioLoader.def`)
 - `luaopen_RuntimeAudioLoader(void*)` / `lua_RuntimeAudioLoader_Reload(void*)` / `lua_RuntimeAudioLoader_Status(void*)` — ABI-neutral Lua entry points.
@@ -127,7 +127,7 @@ Developed collaboratively by **Fawwaz Shahrom (`sincerity21` / `sincerity2103`)*
 - **sincerity21 / sincerity2103 (Fawwaz Shahrom)** — Author / Maintainer.
 - **M4rkoz** — Wwise event guidance and troubleshooting.
 - **Grok 4.7 (SpaceXAI)** — AI collaborator (v1.0.0).
-- **Antigravity (Google DeepMind)** — AI collaborator (v1.1.0).
+- **Antigravity (Google DeepMind)** — AI collaborator (v1.1.0–v1.2.0).
 - **kosnag, glgen & Rythus** (uploaded by **kosnagspb**) — [Unreal Engine 4 Scripting System (UE4SS)](https://www.nexusmods.com/acecombat7skiesunknown/mods/2474) for Ace Combat 7.
 - **RE-UE4SS Contributors** — Upstream [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) scripting framework.
 
@@ -135,4 +135,4 @@ Developed collaboratively by **Fawwaz Shahrom (`sincerity21` / `sincerity2103`)*
 
 This is an unofficial, fan-made community mod containing **no game assets, executables, memory dumps, or decryption keys**. *Ace Combat 7: Skies Unknown* is a trademark of Bandai Namco Entertainment Inc. / Project Aces.
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE) (`LicenseRef-MITNC-1.1`, [the-shop/mitnc](https://github.com/the-shop/mitnc)).

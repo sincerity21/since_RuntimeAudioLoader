@@ -50,7 +50,7 @@ if not ok_init then
     return
 end
 
-log("Initialized RuntimeAudioLoader v1.1.0 by sincerity2103 — see RuntimeAudioLoader.log. The HUD init and sound-post detours are native; this script does not RegisterHook.")
+log("Initialized RuntimeAudioLoader v1.2.0 by sincerity2103 — see RuntimeAudioLoader.log. The HUD init and sound-post detours are native; this script does not RegisterHook.")
 
 local reload_fn = package.loadlib(dll_path, "lua_RuntimeAudioLoader_Reload")
 local status_fn = package.loadlib(dll_path, "lua_RuntimeAudioLoader_Status")
